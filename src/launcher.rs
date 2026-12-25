@@ -49,6 +49,7 @@ enum Item {
     Flash,
     Band,
     Bubbles,
+    Hint,
     Elsewhere,
     Reset,
     Hotkey,
@@ -59,8 +60,9 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 16] = [
-    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Elsewhere, Reset,
+const ITEMS: [Item; 17] = [
+    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
+    Reset,
     Hotkey, AutoUpdate, Update, Shoot, Shots,
 ];
 
@@ -123,7 +125,7 @@ pub struct Launcher {
 
 impl Item {
     fn area(self) -> [f32; 4] {
-        let row = |n: f32| [40.0, 130.0 + n * 43.0, 480.0, 38.0];
+        let row = |n: f32| [40.0, 126.0 + n * 40.0, 480.0, 36.0];
         match self {
             Hue => row(0.0),
             Saturation => row(1.0),
@@ -134,8 +136,9 @@ impl Item {
             Flash => row(6.0),
             Band => row(7.0),
             Bubbles => row(8.0),
-            Elsewhere => row(9.0),
-            Reset => row(10.0),
+            Hint => row(9.0),
+            Elsewhere => row(10.0),
+            Reset => row(11.0),
             Hotkey => [592.0, 366.0, 488.0, 56.0],
             AutoUpdate => [592.0, 440.0, 488.0, 40.0],
             Update => [872.0, 488.0, 208.0, 40.0],
@@ -161,6 +164,7 @@ impl Item {
             Flash => &mut s.style.flash,
             Band => &mut s.style.band,
             Bubbles => &mut s.style.bubbles,
+            Hint => &mut s.style.hint,
             Elsewhere => &mut s.style.elsewhere,
             AutoUpdate => &mut s.auto_update,
             _ => return None,
@@ -178,6 +182,7 @@ impl Item {
             Flash => "ВСПЫШКА",
             Band => "ЛЕНТА «СНИМОК»",
             Bubbles => "ПУЗЫРЬКИ",
+            Hint => "ПОДСКАЗКА СЛЕВА СНИЗУ",
             Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
             Hotkey => "КЛАВИША СНИМКА",

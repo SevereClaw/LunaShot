@@ -440,9 +440,14 @@ impl Overlay {
         }
     }
 
-    fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32) {
+    /// Подсказку можно убрать, но об отправке на сайт человек должен знать всегда.
+    fn shows_hint(&self) -> bool {
+        self.style.hint || self.to_site()
+    }
+
+    /// Подсказка слева снизу.
+    fn draw_hint(&self, g: &mut Gfx, w: f32, h: f32, hud: f32) {
         let u = h / 1080.0;
-        // Подсказка слева снизу.
         let k = out_back(span(self.now, 0.16, 0.38)) * hud;
         let a = clamp01(k * 1.2);
         let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
@@ -460,6 +465,13 @@ impl Overlay {
         let tw = g.text_width(Face::Semi, px, &hint);
         g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
         g.text(xf, 66.0, -17.0 + px / 3.0, Face::Semi, px, &hint, fade(NAVY, a));
+    }
+
+    fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32) {
+        let u = h / 1080.0;
+        if self.shows_hint() {
+            self.draw_hint(g, w, h, hud);
+        }
 
         // Дата и настоящая фаза луны справа сверху.
         let k = out_back(span(self.now, 0.22, 0.38)) * hud;
@@ -882,6 +894,17 @@ mod tests {
     fn pair() -> Overlay {
         Overlay::new(vec![ONE, TWO], [0.0, 0.0], String::new(), Style::default())
     }
+    #[test]
+    fn hidden_hint_still_warns_about_the_site() {
+        let mut o = overlay();
+        assert!(o.shows_hint());
+        o.style.hint = false;
+        o.allow_site();
+        assert!(!o.shows_hint());
+        o.toggle_site();
+        assert!(o.shows_hint());
+    }
+
     #[test]
     fn site_is_off_until_asked() {
         let mut o = overlay();
