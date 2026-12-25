@@ -1,0 +1,696 @@
+//! Сценарий оверлея: выбор области и анимация снимка.
+use crate::capture::Rect;
+use crate::gfx::{fade, Color, Face, Fill, Gfx, ScreenPass, Xf};
+use chrono::{Datelike, Local, Utc};
+
+const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
+const INK: Color = [0.008, 0.024, 0.11, 1.0];
+const NAVY: Color = [0.01, 0.07, 0.36, 1.0];
+const AZURE: Color = [0.05, 0.60, 1.0, 1.0];
+const CYAN: Color = [0.55, 0.94, 1.0, 1.0];
+const RED: Color = [0.93, 0.07, 0.25, 1.0];
+
+const OPEN: f32 = 0.42; // шторка при открытии
+const CANCEL: f32 = 0.22;
+const BURST: f32 = 0.13; // трещины -> осколки
+const HOLD: f32 = 2.0; // когда начинать возврат
+const LEAVE: f32 = 0.5; // длительность возврата
+const RESULT_LIMIT: f32 = 15.0; // дольше сохранение не ждём
+const CLICK_SLOP: f32 = 5.0;
+
+fn clamp01(x: f32) -> f32 {
+    x.clamp(0.0, 1.0)
+}
+/// Доля пути от `from` длиной `len`.
+fn span(t: f32, from: f32, len: f32) -> f32 {
+    clamp01((t - from) / len)
+}
+fn out_cubic(x: f32) -> f32 {
+    1.0 - (1.0 - x).powi(3)
+}
+fn out_expo(x: f32) -> f32 {
+    if x >= 1.0 { 1.0 } else { 1.0 - 2f32.powf(-10.0 * x) }
+}
+fn out_back(x: f32) -> f32 {
+    let c = 1.35;
+    1.0 + (c + 1.0) * (x - 1.0).powi(3) + c * (x - 1.0).powi(2)
+}
+fn in_out(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+fn mix(a: f32, b: f32, k: f32) -> f32 {
+    a + (b - a) * k
+}
+
+struct Rng(u32);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        mix(a, b, self.next())
+    }
+}
+
+struct Shard {
+    pts: Vec<[f32; 2]>,
+    center: [f32; 2],
+    velocity: [f32; 3],
+    axis: [f32; 3],
+    spin: f32,
+    delay: f32,
+}
+
+/// Чем закончилось сохранение — готовые строки для плашки.
+pub struct Status {
+    pub ok: bool,
+    pub title: String,
+    pub detail: String,
+}
+
+struct Taken {
+    at: f32,
+    rect: Rect,
+    shards: Vec<Shard>,
+    status: Option<(f32, Status)>,
+    skipped: Option<f32>,
+}
+
+enum Phase {
+    Select,
+    Cancel(f32),
+    Taken(Taken),
+}
+
+pub struct Overlay {
+    w: f32,
+    h: f32,
+    now: f32,
+    pub mouse: [f32; 2],
+    drag: Option<[f32; 2]>,
+    hud: f32,
+    phase: Phase,
+    hint: String,
+}
+
+impl Overlay {
+    pub fn new(w: u32, h: u32, mouse: [f32; 2], hint: String) -> Self {
+        Overlay {
+            w: w as f32,
+            h: h as f32,
+            now: 0.0,
+            mouse,
+            drag: None,
+            hud: 1.0,
+            phase: Phase::Select,
+            hint,
+        }
+    }
+
+    pub fn press(&mut self) {
+        match self.phase {
+            Phase::Select => self.drag = Some(self.mouse),
+            _ => self.skip(),
+        }
+    }
+
+    /// Возвращает область, если снимок сделан.
+    pub fn release(&mut self) -> Option<Rect> {
+        let from = self.drag.take()?;
+        let far = (self.mouse[0] - from[0]).abs().max((self.mouse[1] - from[1]).abs());
+        let rect = if far < CLICK_SLOP { self.full() } else { self.selection(from) };
+        Some(self.take(rect))
+    }
+
+    pub fn take_full(&mut self) -> Option<Rect> {
+        matches!(self.phase, Phase::Select).then(|| {
+            self.drag = None;
+            self.take(self.full())
+        })
+    }
+
+    /// Esc или правая кнопка: отмена выбора либо пропуск анимации.
+    pub fn dismiss(&mut self) {
+        match self.phase {
+            Phase::Select => {
+                self.drag = None;
+                self.phase = Phase::Cancel(self.now);
+            }
+            _ => self.skip(),
+        }
+    }
+
+    pub fn set_status(&mut self, status: Status) {
+        if let Phase::Taken(t) = &mut self.phase {
+            t.status = Some((self.now - t.at, status));
+        }
+    }
+
+    fn skip(&mut self) {
+        if let Phase::Taken(t) = &mut self.phase {
+            t.skipped.get_or_insert(self.now - t.at);
+        }
+    }
+
+    fn full(&self) -> Rect {
+        Rect { x: 0, y: 0, w: self.w as u32, h: self.h as u32 }
+    }
+
+    fn selection(&self, from: [f32; 2]) -> Rect {
+        let axis = |a: f32, b: f32, max: f32| {
+            let lo = a.min(b).floor().clamp(0.0, max - 1.0);
+            let hi = a.max(b).floor().clamp(0.0, max - 1.0);
+            (lo as u32, (hi - lo) as u32 + 1)
+        };
+        let (x, w) = axis(from[0], self.mouse[0], self.w);
+        let (y, h) = axis(from[1], self.mouse[1], self.h);
+        Rect { x, y, w, h }
+    }
+
+    fn take(&mut self, rect: Rect) -> Rect {
+        let c = [rect.x as f32 + rect.w as f32 * 0.5, rect.y as f32 + rect.h as f32 * 0.5];
+        self.phase = Phase::Taken(Taken {
+            at: self.now,
+            rect,
+            shards: shatter(c, self.w, self.h),
+            status: None,
+            skipped: None,
+        });
+        rect
+    }
+
+    /// Рисует кадр. `false` — оверлей пора закрыть.
+    pub fn frame(&mut self, g: &mut Gfx, dt: f32) -> bool {
+        self.now += dt;
+        let target = if self.drag.is_some() { 0.0 } else { 1.0 };
+        self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
+        match &self.phase {
+            Phase::Select => {
+                self.draw_select(g, out_cubic(clamp01(self.now / OPEN)), self.hud);
+                g.flush();
+                true
+            }
+            Phase::Cancel(at) => {
+                let k = clamp01((self.now - at) / CANCEL);
+                self.draw_select(g, 1.0 - in_out(k), 0.0);
+                g.flush();
+                k < 1.0
+            }
+            Phase::Taken(t) => self.draw_taken(g, t),
+        }
+    }
+
+    fn draw_select(&self, g: &mut Gfx, wipe: f32, hud: f32) {
+        let u = self.h / 1080.0;
+        let rect = self.drag.map(|from| self.selection(from));
+        let sel = rect.map_or([0.0; 4], |r| {
+            [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
+        });
+        g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, sel, ripple: [0.0; 3] });
+
+        if let Some(r) = rect {
+            let [x0, y0, x1, y1] = sel;
+            let b = (2.0 * u).round().max(1.0);
+            // Рамка снаружи области, чтобы не закрывать пиксели снимка.
+            g.rect(x0 - b, y0 - b, x1 + b, y0, WHITE);
+            g.rect(x0 - b, y1, x1 + b, y1 + b, WHITE);
+            g.rect(x0 - b, y0, x0, y1, WHITE);
+            g.rect(x1, y0, x1 + b, y1, WHITE);
+            // Лазурные уголки.
+            let (o, l, t) = (9.0 * u, 34.0 * u, 6.0 * u);
+            for (x, y, sx, sy) in [(x0 - o, y0 - o, 1.0, 1.0), (x1 + o, y1 + o, -1.0, -1.0)] {
+                g.solid([[x, y], [x + l * sx * 1.5, y], [x + (l * 1.5 - t) * sx, y + t * sy], [x, y + t * sy]], AZURE);
+                g.solid([[x, y], [x + t * sx, y], [x + t * sx, y + (l - t) * sy], [x, y + l * sy]], AZURE);
+            }
+            let label = format!("{} × {}", r.w, r.h);
+            let px = 34.0 * u;
+            let (lw, lh) = (g.text_width(Face::Black, px, &label) + 44.0 * u, 46.0 * u);
+            let lx = (x1 - lw).clamp(8.0 * u, self.w - lw - 20.0 * u);
+            let mut ly = y1 + 18.0 * u;
+            if ly + lh > self.h - 8.0 * u {
+                ly = if y0 - lh - 18.0 * u > 0.0 { y0 - lh - 18.0 * u } else { y1 - lh - 18.0 * u };
+            }
+            let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+            g.slab(id, lx + 7.0 * u, ly + 7.0 * u, lw, lh, 12.0 * u, INK);
+            g.slab(id, lx, ly, lw, lh, 12.0 * u, WHITE);
+            g.text(id, lx + 26.0 * u, ly + 35.0 * u, Face::Black, px, &label, NAVY);
+        } else if hud > 0.01 {
+            let k = out_cubic(span(self.now, 0.12, 0.3)) * hud;
+            let [x, y] = [self.mouse[0].floor() + 0.5, self.mouse[1].floor() + 0.5];
+            g.line([0.0, y], [self.w, y], 1.0, fade(CYAN, 0.45 * k));
+            g.line([x, 0.0], [x, self.h], 1.0, fade(CYAN, 0.45 * k));
+        }
+        if hud > 0.01 {
+            self.draw_hud(g, u, hud);
+        }
+    }
+
+    fn draw_hud(&self, g: &mut Gfx, u: f32, hud: f32) {
+        // Подсказка слева снизу.
+        let k = out_back(span(self.now, 0.16, 0.38)) * hud;
+        let a = clamp01(k * 1.2);
+        let xf = Xf::new(mix(-900.0, 0.0, k) * u, self.h - 40.0 * u, -7.0, u);
+        let title = "ВЫДЕЛИ ОБЛАСТЬ";
+        let w = g.text_width(Face::Black, 100.0, title) + 190.0;
+        g.slab(xf, -80.0, -150.0, w + 22.0, 116.0, 34.0, fade(AZURE, a));
+        g.slab(xf, -80.0, -162.0, w, 116.0, 34.0, fade(INK, a));
+        g.text(xf, 64.0, -69.0, Face::Black, 100.0, title, fade(WHITE, a));
+        let tw = g.text_width(Face::Semi, 27.0, &self.hint);
+        g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
+        g.text(xf, 66.0, -8.0, Face::Semi, 27.0, &self.hint, fade(NAVY, a));
+
+        // Дата и настоящая фаза луны справа сверху.
+        let k = out_back(span(self.now, 0.22, 0.38)) * hud;
+        let a = clamp01(k * 1.2);
+        let today = Local::now();
+        let day = today.day().to_string();
+        const MONTHS: [&str; 12] = [
+            "ЯНВАРЯ", "ФЕВРАЛЯ", "МАРТА", "АПРЕЛЯ", "МАЯ", "ИЮНЯ", "ИЮЛЯ", "АВГУСТА", "СЕНТЯБРЯ",
+            "ОКТЯБРЯ", "НОЯБРЯ", "ДЕКАБРЯ",
+        ];
+        const DAYS: [&str; 7] =
+            ["ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА", "ВОСКРЕСЕНЬЕ"];
+        let month = MONTHS[today.month0() as usize];
+        let weekday = DAYS[today.weekday().num_days_from_monday() as usize];
+        let phase = moon_phase(Utc::now().timestamp());
+        let days = ((0.5 - phase).rem_euclid(1.0) * SYNODIC).round() as i32;
+        let moon_line = match days {
+            0 | 29 | 30 => "ПОЛНОЛУНИЕ".to_string(),
+            n => format!("ДО ПОЛНОЛУНИЯ: {n}"),
+        };
+
+        let xf = Xf::new(self.w + mix(520.0, 0.0, k) * u, 0.0, 0.0, u);
+        g.slab(xf, -500.0, 0.0, 600.0, 168.0, 70.0, fade(INK, a * 0.94));
+        g.slab(xf, -512.0, 0.0, 9.0, 168.0, 70.0, fade(CYAN, a));
+        let dw = g.text_width(Face::Black, 132.0, &day);
+        g.text(xf, -322.0 - dw, 128.0, Face::Black, 132.0, &day, fade(WHITE, a));
+        g.text(xf, -304.0, 68.0, Face::Black, 44.0, month, fade(WHITE, a));
+        g.text(xf, -309.0, 100.0, Face::Semi, 28.0, weekday, fade(CYAN, a));
+        g.text(xf, -313.0, 131.0, Face::Semi, 22.0, &moon_line, fade(WHITE, a * 0.75));
+        draw_moon(g, xf, -76.0, 82.0, 46.0, phase as f32, a);
+    }
+
+    fn draw_taken(&self, g: &mut Gfx, s: &Taken) -> bool {
+        let t = self.now - s.at;
+        let u = self.h / 1080.0;
+        let (w, h) = (self.w, self.h);
+
+        // Анимация не уходит, пока файл не записан и плашку не успели прочесть.
+        let leave_at = match (&s.status, s.skipped) {
+            (Some((at, st)), None) => HOLD.max(at + if st.ok { 1.0 } else { 3.5 }),
+            (Some((at, st)), Some(skip)) if st.ok => skip.max(*at),
+            (Some((at, _)), Some(skip)) => skip.max(at + 1.5),
+            (None, _) => RESULT_LIMIT,
+        };
+        let leave = span(t, leave_at, LEAVE);
+        let exit = in_out(leave);
+
+        let c = [s.rect.x as f32 + s.rect.w as f32 * 0.5, s.rect.y as f32 + s.rect.h as f32 * 0.5];
+        g.screen_pass(ScreenPass {
+            mode: 1,
+            time: self.now,
+            wipe: 0.0,
+            sel: [0.0; 4],
+            ripple: [c[0], c[1], (t - BURST).max(0.0)],
+        });
+
+        self.draw_band(g, t, u);
+        for shard in &s.shards {
+            draw_shard(g, shard, t, w, h, u);
+        }
+        // Возврат к рабочему столу: шторка поверх сцены, карточка — поверх шторки.
+        if leave > 0.0 {
+            g.screen_pass(ScreenPass {
+                mode: 2,
+                time: self.now,
+                wipe: exit,
+                sel: [0.0; 4],
+                ripple: [0.0; 3],
+            });
+        }
+        self.draw_card(g, s, t, leave, u);
+        if let Some((at, status)) = &s.status {
+            draw_caption(g, t - at.max(0.62), leave, status, h, u);
+        }
+
+        // Вспышка.
+        let flash = 0.9 * (1.0 - span(t, 0.0, 0.09)) + 0.75 * bump(t, BURST, 0.2);
+        if flash > 0.0 {
+            g.rect(0.0, 0.0, w, h, fade(WHITE, flash));
+        }
+        g.flush();
+        leave < 1.0
+    }
+
+    /// Чёрная диагональная лента с бегущей надписью.
+    fn draw_band(&self, g: &mut Gfx, t: f32, u: f32) {
+        let k = out_expo(span(t, 0.2, 0.5));
+        if k <= 0.0 {
+            return;
+        }
+        let len = self.w / u + 900.0;
+        let xf = Xf::new(self.w * 0.5, self.h * 0.50, -9.0, u);
+        let x0 = -len * 0.5;
+        g.slab(xf, x0, -205.0, len * out_expo(span(t, 0.27, 0.5)), 26.0, 60.0, WHITE);
+        g.slab(xf, x0, -170.0, len * k, 340.0, 90.0, INK);
+        g.slab(xf, x0, 178.0, len * out_expo(span(t, 0.32, 0.5)), 12.0, 60.0, CYAN);
+
+        let word = "СНИМОК   ";
+        let px = 400.0;
+        let ww = g.text_width(Face::Black, px, word);
+        let drift = -(t * 260.0) % ww;
+        let alpha = span(t, 0.3, 0.2);
+        let mut x = x0 + drift;
+        while x < len * 0.5 {
+            g.text(xf, x, 142.0, Face::Black, px, word, fade([0.03, 0.20, 0.78, 1.0], alpha));
+            x += ww;
+        }
+    }
+
+    /// Сам снимок: вылетает из экрана, зависает наклонённым и улетает в угол.
+    fn draw_card(&self, g: &mut Gfx, s: &Taken, t: f32, leave: f32, u: f32) {
+        let (rw, rh) = (s.rect.w as f32, s.rect.h as f32);
+        let fit = (self.w * 0.54 / rw).min(self.h * 0.56 / rh).min(3.0 * u.max(1.0));
+        let pop = out_back(span(t, BURST * 0.6, 0.5));
+        let rest = (t - 0.5).max(0.0);
+        let sway = (rest * 1.7).sin();
+        let gone = leave * leave * leave;
+
+        let cx = mix(s.rect.x as f32 + rw * 0.5, self.w * 0.5, pop);
+        let cy = mix(s.rect.y as f32 + rh * 0.5, self.h * 0.46 + sway * 7.0 * u, pop);
+        let cx = mix(cx, self.w * 1.02, gone);
+        let cy = mix(cy, self.h * 1.02, gone);
+        let scale = mix(1.0, fit, pop) * mix(1.0, 0.03, gone);
+        let xf = Xf::new(cx, cy, mix(0.0, -5.0 + sway * 0.5, pop) + gone * 28.0, scale);
+
+        let (x, y) = (rw * 0.5, rh * 0.5);
+        let q = |dx: f32, dy: f32, m: f32| {
+            let (dx, dy, m) = (dx * u / scale, dy * u / scale, m * u / scale);
+            [
+                xf.at(-x - m + dx, -y - m + dy),
+                xf.at(x + m + dx, -y - m + dy),
+                xf.at(x + m + dx, y + m + dy),
+                xf.at(-x - m + dx, y + m + dy),
+            ]
+        };
+        let lift = pop * (1.0 - gone);
+        g.solid(q(34.0 * lift, 34.0 * lift, 10.0 * lift), fade(INK, 0.55));
+        g.solid(q(-20.0 * lift, 18.0 * lift, 10.0 * lift), AZURE);
+        g.solid(q(0.0, 0.0, 10.0 * lift), WHITE);
+        let (u0, v0) = (s.rect.x as f32 / self.w, s.rect.y as f32 / self.h);
+        let (u1, v1) = (u0 + rw / self.w, v0 + rh / self.h);
+        g.quad(q(0.0, 0.0, 0.0), [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], WHITE, Fill::Shot);
+
+        // Блик пробегает по карточке.
+        let gl = span(t, 0.62, 0.55);
+        if gl > 0.0 && gl < 1.0 {
+            let slant = rh * 0.35;
+            let gw = rw * 0.16;
+            let gx = mix(-x - gw - slant, x + slant, in_out(gl));
+            let cut = |v: f32| v.clamp(-x, x);
+            g.solid(
+                [
+                    xf.at(cut(gx + slant), -y),
+                    xf.at(cut(gx + gw + slant), -y),
+                    xf.at(cut(gx + gw), y),
+                    xf.at(cut(gx), y),
+                ],
+                fade(WHITE, 0.42),
+            );
+        }
+    }
+}
+
+/// Всплеск: 0 до `from`, скачок до 1 и плавный спад за `len`.
+fn bump(t: f32, from: f32, len: f32) -> f32 {
+    if t < from { 0.0 } else { (1.0 - span(t, from, len)).powi(2) }
+}
+
+fn draw_caption(g: &mut Gfx, t: f32, leave: f32, s: &Status, h: f32, u: f32) {
+    // Плашка въезжает слева и туда же уезжает.
+    let away = |from: f32| 1.0 - span(leave, from, 0.45).powi(2);
+    let k = out_expo(span(t, 0.0, 0.45)) * away(0.1);
+    if k <= 0.0 {
+        return;
+    }
+    let k2 = out_expo(span(t, 0.09, 0.45)) * away(0.0);
+    let xf = Xf::new(0.0, h * 0.895, -7.0, u);
+    let tw = g.text_width(Face::Black, 124.0, &s.title);
+    let dw = g.text_width(Face::Semi, 34.0, &s.detail);
+    let accent = if s.ok { AZURE } else { RED };
+    let slide = mix(-(tw + 500.0), 0.0, k);
+    g.slab(xf, -120.0 + slide * 1.25, -118.0, tw + 360.0, 140.0, 42.0, accent);
+    g.slab(xf, -120.0 + slide, -134.0, tw + 320.0, 140.0, 42.0, WHITE);
+    g.text(xf, 110.0 + slide, -22.0, Face::Black, 124.0, &s.title, if s.ok { NAVY } else { RED });
+    let slide2 = mix(-(dw + 500.0), 0.0, k2);
+    g.slab(xf, -120.0 + slide2, 14.0, dw + 290.0, 54.0, 16.0, INK);
+    g.text(xf, 114.0 + slide2, 53.0, Face::Semi, 34.0, &s.detail, CYAN);
+}
+
+/// Колет экран на осколки: радиальные трещины плюс неровные кольца.
+fn shatter(c: [f32; 2], w: f32, h: f32) -> Vec<Shard> {
+    const SPOKES: usize = 15;
+    const RINGS: [f32; 7] = [0.0, 0.055, 0.14, 0.26, 0.42, 0.64, 1.0];
+    let mut rng = Rng(0x9E37_79B9 ^ ((c[0] as u32) << 12) ^ c[1] as u32);
+    let reach = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
+        .iter()
+        .map(|p: &[f32; 2]| (p[0] - c[0]).hypot(p[1] - c[1]))
+        .fold(0.0, f32::max);
+
+    let mut grid = Vec::new();
+    for (i, r) in RINGS.iter().enumerate() {
+        let last = i == RINGS.len() - 1;
+        let row: Vec<[f32; 2]> = (0..SPOKES)
+            .map(|k| {
+                let a = (k as f32 + rng.range(-0.32, 0.32)) / SPOKES as f32 * std::f32::consts::TAU;
+                // Внешнее кольцо заведомо за экраном даже посередине между лучами.
+                let rr = if last { reach * 1.3 } else { reach * r * rng.range(0.8, 1.2) };
+                [c[0] + a.cos() * rr, c[1] + a.sin() * rr]
+            })
+            .collect();
+        grid.push(row);
+    }
+
+    let mut shards = Vec::new();
+    for i in 0..RINGS.len() - 1 {
+        for k in 0..SPOKES {
+            let n = (k + 1) % SPOKES;
+            let (a, b, d, e) = (grid[i][k], grid[i][n], grid[i + 1][n], grid[i + 1][k]);
+            let tris: Vec<[[f32; 2]; 3]> = if i == 0 {
+                vec![[a, d, e]]
+            } else if rng.next() < 0.5 {
+                vec![[a, b, d], [a, d, e]]
+            } else {
+                vec![[a, b, e], [b, d, e]]
+            };
+            for tri in tris {
+                let pts = clip(tri.to_vec(), w, h);
+                if pts.len() < 3 {
+                    continue;
+                }
+                let m = pts.len() as f32;
+                let center =
+                    [pts.iter().map(|p| p[0]).sum::<f32>() / m, pts.iter().map(|p| p[1]).sum::<f32>() / m];
+                let (dx, dy) = (center[0] - c[0], center[1] - c[1]);
+                let dist = dx.hypot(dy).max(1.0);
+                let speed = h * rng.range(0.35, 1.0);
+                shards.push(Shard {
+                    pts,
+                    center,
+                    velocity: [
+                        dx / dist * speed,
+                        dy / dist * speed - h * rng.range(0.0, 0.3),
+                        rng.range(0.15, 1.0),
+                    ],
+                    axis: {
+                        let v = [rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-0.4, 0.4)];
+                        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(0.05);
+                        [v[0] / l, v[1] / l, v[2] / l]
+                    },
+                    spin: rng.range(2.0, 6.5),
+                    delay: BURST + dist / reach * 0.16,
+                });
+            }
+        }
+    }
+    shards
+}
+
+/// Обрезка многоугольника по границам экрана (Сазерленд — Ходжман).
+fn clip(mut poly: Vec<[f32; 2]>, w: f32, h: f32) -> Vec<[f32; 2]> {
+    for (axis, limit, sign) in [(0, 0.0, 1.0), (0, w, -1.0), (1, 0.0, 1.0), (1, h, -1.0)] {
+        let side = |p: &[f32; 2]| (p[axis] - limit) * sign;
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (da, db) = (side(&a), side(&b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let k = da / (da - db);
+                out.push([mix(a[0], b[0], k), mix(a[1], b[1], k)]);
+            }
+        }
+        poly = out;
+    }
+    poly
+}
+
+fn draw_shard(g: &mut Gfx, s: &Shard, t: f32, w: f32, h: f32, u: f32) {
+    let f = (t - s.delay).max(0.0);
+    let alpha = 1.0 - span(f, 0.65, 0.3);
+    if alpha <= 0.0 {
+        return;
+    }
+    let (sin, cos) = (s.spin * f).sin_cos();
+    let [ax, ay, az] = s.axis;
+    let origin = [
+        s.center[0] + s.velocity[0] * f,
+        s.center[1] + s.velocity[1] * f + h * 1.1 * f * f,
+        s.velocity[2] * f * 0.55,
+    ];
+    let place = |p: &[f32; 2]| -> [f32; 3] {
+        // Формула Родрига для точки в плоскости экрана.
+        let (x, y) = (p[0] - s.center[0], p[1] - s.center[1]);
+        let dot = (ax * x + ay * y) * (1.0 - cos);
+        let rx = x * cos - az * y * sin + ax * dot;
+        let ry = y * cos + az * x * sin + ay * dot;
+        let rz = (ax * y - ay * x) * sin + az * dot;
+        // Осколок летит на зрителя: глубина w < 1 приближает.
+        let depth = (1.0 - origin[2] - rz / (h * 1.6)).max(0.12);
+        let sx = w * 0.5 + (origin[0] + rx - w * 0.5) / depth;
+        let sy = h * 0.5 + (origin[1] + ry - h * 0.5) / depth;
+        [sx, sy, depth]
+    };
+    let pts: Vec<[f32; 3]> = s.pts.iter().map(place).collect();
+
+    // Поворот к свету даёт короткий отблеск.
+    let glint = (s.spin * f * 1.3 + s.center[0]).sin().max(0.0).powi(6) * span(f, 0.0, 0.1);
+    let tint = [glint * 0.55, glint * 0.62, glint * 0.6, alpha];
+    for i in 1..pts.len() - 1 {
+        for j in [0, i, i + 1] {
+            let p = s.pts[j];
+            g.vertex(pts[j], [p[0] / w, p[1] / h], tint, Fill::Shard);
+        }
+    }
+    let crack = span(t, s.delay - BURST, 0.06);
+    if crack > 0.0 {
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            g.line([a[0], a[1]], [b[0], b[1]], 2.2 * u, fade([0.85, 0.98, 1.0, 1.0], crack * alpha * 0.9));
+        }
+    }
+}
+
+const SYNODIC: f64 = 29.530588853;
+
+/// Доля лунного цикла: 0 — новолуние, 0.5 — полнолуние.
+fn moon_phase(unix: i64) -> f64 {
+    const NEW_MOON: i64 = 947_182_440; // 2000-01-06 18:14 UTC
+    ((unix - NEW_MOON) as f64 / 86_400.0 / SYNODIC).rem_euclid(1.0)
+}
+
+fn draw_moon(g: &mut Gfx, xf: Xf, cx: f32, cy: f32, r: f32, phase: f32, a: f32) {
+    const N: usize = 40;
+    let limb = |i: usize| {
+        let ang = i as f32 / N as f32 * std::f32::consts::PI;
+        (ang.sin() * r, -ang.cos() * r)
+    };
+    let c = (phase * std::f32::consts::TAU).cos();
+    for i in 0..N {
+        let ((x0, y0), (x1, y1)) = (limb(i), limb(i + 1));
+        let strip = |g: &mut Gfx, l: f32, rr: f32, col: Color| {
+            g.solid(
+                [xf.at(cx + x0 * l, cy + y0), xf.at(cx + x0 * rr, cy + y0), xf.at(cx + x1 * rr, cy + y1), xf.at(cx + x1 * l, cy + y1)],
+                col,
+            );
+        };
+        strip(g, -1.0, 1.0, fade([0.05, 0.16, 0.42, 1.0], a));
+        let (l, rr) = if phase < 0.5 { (c, 1.0) } else { (-1.0, -c) };
+        strip(g, l, rr, fade([0.93, 0.99, 1.0, 1.0], a));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlay() -> Overlay {
+        Overlay::new(1920, 1080, [0.0, 0.0], String::new())
+    }
+
+    #[test]
+    fn drag_in_any_direction_gives_same_inclusive_rect() {
+        let want = Rect { x: 100, y: 50, w: 201, h: 101 };
+        for (a, b) in [([100.0, 50.0], [300.0, 150.0]), ([300.0, 150.0], [100.0, 50.0])] {
+            let mut o = overlay();
+            o.mouse = a;
+            o.press();
+            o.mouse = b;
+            assert_eq!(o.release(), Some(want));
+        }
+    }
+
+    #[test]
+    fn drag_outside_screen_is_clamped() {
+        let mut o = overlay();
+        o.mouse = [-40.0, 1000.0];
+        o.press();
+        o.mouse = [5000.0, 5000.0];
+        assert_eq!(o.release(), Some(Rect { x: 0, y: 1000, w: 1920, h: 80 }));
+    }
+
+    #[test]
+    fn click_takes_whole_screen_once() {
+        let mut o = overlay();
+        o.mouse = [500.0, 500.0];
+        o.press();
+        assert_eq!(o.release(), Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+        o.press();
+        assert_eq!(o.release(), None);
+        assert_eq!(o.take_full(), None);
+    }
+
+    #[test]
+    fn cancel_during_drag_takes_nothing() {
+        let mut o = overlay();
+        o.press();
+        o.mouse = [500.0, 500.0];
+        o.dismiss();
+        assert_eq!(o.release(), None);
+    }
+
+    #[test]
+    fn shards_cover_the_whole_screen() {
+        for c in [[960.0, 540.0], [0.0, 0.0], [1900.0, 30.0], [5.0, 1079.0]] {
+            let area: f32 = shatter(c, 1920.0, 1080.0)
+                .iter()
+                .map(|s| {
+                    let p = &s.pts;
+                    (0..p.len())
+                        .map(|i| {
+                            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                            a[0] * b[1] - b[0] * a[1]
+                        })
+                        .sum::<f32>()
+                        .abs()
+                        * 0.5
+                })
+                .sum();
+            let full = 1920.0 * 1080.0;
+            assert!((area / full - 1.0).abs() < 0.01, "центр {c:?}: покрыто {}", area / full);
+        }
+    }
+
+    #[test]
+    fn moon_matches_known_dates() {
+        // Полнолуние 2024-01-25 17:54 UTC, новолуние 2024-04-08 18:21 UTC (затмение).
+        assert!((moon_phase(1_706_205_240) - 0.5).abs() < 0.03);
+        let new = moon_phase(1_712_600_460);
+        assert!(new < 0.03 || new > 0.97);
+    }
+}
