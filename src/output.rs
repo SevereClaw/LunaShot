@@ -1,4 +1,5 @@
-//! Сохранение в PNG и копирование в буфер обмена.
+//! Сохранение в PNG по папкам и копирование в буфер обмена.
+use chrono::{DateTime, Datelike, Local};
 use std::{
     borrow::Cow,
     fs::{self, File},
@@ -18,7 +19,17 @@ pub fn folder() -> PathBuf {
         .join("Lunashot")
 }
 
-pub fn deliver(rgba: Vec<u8>, w: u32, h: u32) -> Outcome {
+/// Папка снимка: `2026-12 Декабрь\Chrome`. Цифры впереди, чтобы месяцы шли по порядку.
+fn shelf(at: DateTime<Local>, app: &str) -> PathBuf {
+    const MONTHS: [&str; 12] = [
+        "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь",
+        "Октябрь", "Ноябрь", "Декабрь",
+    ];
+    let month = format!("{} {}", at.format("%Y-%m"), MONTHS[at.month0() as usize]);
+    Path::new(&month).join(app)
+}
+
+pub fn deliver(rgba: Vec<u8>, w: u32, h: u32, app: &str) -> Outcome {
     let clipboard = arboard::Clipboard::new()
         .and_then(|mut c| {
             c.set_image(arboard::ImageData {
@@ -28,12 +39,13 @@ pub fn deliver(rgba: Vec<u8>, w: u32, h: u32) -> Outcome {
             })
         })
         .map_err(|e| e.to_string());
-    Outcome { file: save(&folder(), &rgba, w, h), clipboard }
+    Outcome { file: save(&folder(), app, Local::now(), &rgba, w, h), clipboard }
 }
 
-fn save(dir: &Path, rgba: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+fn save(root: &Path, app: &str, at: DateTime<Local>, rgba: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
+    let dir = root.join(shelf(at, app));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = at.format("%Y-%m-%d_%H-%M-%S").to_string();
     // create_new: существующий файл никогда не перезаписывается.
     for n in 0..1000 {
         let name = if n == 0 { format!("{stamp}.png") } else { format!("{stamp}_{n}.png") };
@@ -65,4 +77,22 @@ pub fn write_png(f: File, rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
     wr.write_image_data(rgba).map_err(|e| e.to_string())?;
     wr.finish().map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn shots_are_sorted_by_month_and_program_and_never_overwritten() {
+        let root = std::env::temp_dir().join(format!("lunashot-output-{}", std::process::id()));
+        let at = Local.with_ymd_and_hms(2026, 3, 9, 1, 2, 3).unwrap();
+        let shot = |app: &str| save(&root, app, at, &[255; 4], 1, 1).unwrap();
+        let month = root.join("2026-03 Март");
+        assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03.png"));
+        assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03_1.png"));
+        assert_eq!(shot("Рабочий стол"), month.join("Рабочий стол").join("2026-03-09_01-02-03.png"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

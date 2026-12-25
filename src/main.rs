@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Lunashot: скриншотер, живущий в трее.
 
+mod apps;
 mod capture;
 mod gfx;
 mod launcher;
@@ -103,6 +104,7 @@ struct Panel {
 
 struct Session {
     shot: Shot,
+    windows: apps::Windows,
     overlay: Overlay,
     last: Option<Instant>,
     /// Окно уже обрезано до одного монитора.
@@ -556,6 +558,7 @@ impl App {
             return Ok(());
         }
         let Some(gl) = &self.gl else { return Ok(()) };
+        let windows = apps::Windows::now();
         let shot = capture::grab_desktop(gl.gfx.max_shot())?;
         let mut hint: String = if shot.screens.len() > 1 {
             "КЛИК — МОНИТОР   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ   /   ESC — ОТМЕНА".into()
@@ -565,11 +568,11 @@ impl App {
         if let Some(k) = self.active {
             hint += &format!("   /   {} — СНОВА", hotkey_name(&k).to_uppercase());
         }
-        self.open(shot, hint);
+        self.open(shot, windows, hint);
         Ok(())
     }
 
-    fn open(&mut self, shot: Shot, hint: String) {
+    fn open(&mut self, shot: Shot, windows: apps::Windows, hint: String) {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
@@ -582,7 +585,7 @@ impl App {
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        self.session = Some(Session { shot, overlay, last: None, clipped: false });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -633,10 +636,12 @@ impl App {
     fn deliver(&mut self, rect: capture::Rect) {
         let Some(s) = &self.session else { return };
         let rgba = s.shot.crop_rgba(rect);
+        let [x, y] = rect.center();
+        let app = s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32);
         let proxy = self.proxy.clone();
         self.join_worker();
         self.worker = Some(thread::spawn(move || {
-            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h)));
+            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, &app)));
         }));
     }
 
@@ -673,7 +678,8 @@ fn place(window: &Window, shot: &Shot) {
 pub fn describe(o: &output::Outcome) -> Status {
     let name = |p: &std::path::Path| {
         let file = p.file_name().unwrap_or_default().to_string_lossy();
-        format!("Lunashot\\{file}")
+        let app = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy();
+        format!("{app}\\{file}")
     };
     match (&o.file, &o.clipboard) {
         (Ok(p), Ok(())) => Status {
