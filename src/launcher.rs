@@ -1,0 +1,544 @@
+//! Окно лаунчера: графика с живым показом, клавиша снимка, обновления.
+//! Координаты условные (`SIZE`); окно растягивает их под свой размер.
+use crate::{
+    gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
+    preview::Demo,
+    scene::{clamp01, AZURE, CYAN, INK, NAVY, WHITE},
+    settings::{check_hotkey, hotkey_name, modifiers_name, Settings, Style},
+    update,
+};
+use global_hotkey::hotkey::{HotKey, Modifiers};
+use winit::keyboard::KeyCode;
+
+pub const SIZE: [f32; 2] = [1120.0, 680.0];
+const STAGE: [f32; 4] = [592.0, 40.0, 488.0, 288.0]; // место под живой показ
+const TRACK: (f32, f32) = (234.0, 384.0); // дорожка ползунка внутри строки
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Item {
+    Hue,
+    Saturation,
+    Speed,
+    Water,
+    Spokes,
+    Animation,
+    Flash,
+    Band,
+    Bubbles,
+    Reset,
+    Hotkey,
+    AutoUpdate,
+    Update,
+    Shoot,
+}
+use Item::*;
+
+const ITEMS: [Item; 14] = [
+    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Reset, Hotkey,
+    AutoUpdate, Update, Shoot,
+];
+
+/// Что должна сделать программа в ответ на действие в окне.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Save,
+    /// Освободить клавишу снимка, чтобы её можно было нажать в окне.
+    StartCapture,
+    StopCapture,
+    Bind(HotKey),
+    Update,
+    Shoot,
+    Close,
+}
+
+struct Capture {
+    /// Нажатое, но ещё не отпущенное сочетание.
+    held: Option<HotKey>,
+}
+
+pub struct Launcher {
+    demo: Demo,
+    shot: (u32, u32),
+    now: f32,
+    mouse: [f32; 2],
+    focus: Item,
+    dragging: bool,
+    mods: Modifiers,
+    capture: Option<Capture>,
+    /// Сообщение внизу окна, до следующего действия.
+    pub note: Option<String>,
+}
+
+impl Item {
+    fn area(self) -> [f32; 4] {
+        let row = |n: f32| [40.0, 136.0 + n * 46.0, 480.0, 40.0];
+        match self {
+            Hue => row(0.0),
+            Saturation => row(1.0),
+            Speed => row(2.0),
+            Water => row(3.0),
+            Spokes => row(4.0),
+            Animation => row(5.0),
+            Flash => row(6.0),
+            Band => row(7.0),
+            Bubbles => row(8.0),
+            Reset => row(9.0),
+            Hotkey => [592.0, 366.0, 488.0, 56.0],
+            AutoUpdate => [592.0, 440.0, 488.0, 40.0],
+            Update => [872.0, 488.0, 208.0, 40.0],
+            Shoot => [592.0, 544.0, 488.0, 66.0],
+        }
+    }
+
+    fn slider(self, s: &mut Style) -> Option<(&mut f32, (f32, f32))> {
+        Some(match self {
+            Hue => (&mut s.hue, Style::HUE),
+            Saturation => (&mut s.saturation, Style::SATURATION),
+            Speed => (&mut s.speed, Style::SPEED),
+            Water => (&mut s.water, Style::WATER),
+            Spokes => (&mut s.spokes, Style::SPOKES),
+            _ => return None,
+        })
+    }
+
+    fn toggle(self, s: &mut Settings) -> Option<&mut bool> {
+        Some(match self {
+            Animation => &mut s.style.animation,
+            Flash => &mut s.style.flash,
+            Band => &mut s.style.band,
+            Bubbles => &mut s.style.bubbles,
+            AutoUpdate => &mut s.auto_update,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Hue => "ОТТЕНОК",
+            Saturation => "НАСЫЩЕННОСТЬ",
+            Speed => "СКОРОСТЬ",
+            Water => "БЛИКИ НА ВОДЕ",
+            Spokes => "ОСКОЛКИ",
+            Animation => "АНИМАЦИЯ СНИМКА",
+            Flash => "ВСПЫШКА",
+            Band => "ЛЕНТА «СНИМОК»",
+            Bubbles => "ПУЗЫРЬКИ",
+            Reset => "ВЕРНУТЬ КАК БЫЛО",
+            Hotkey => "КЛАВИША СНИМКА",
+            AutoUpdate => "АВТООБНОВЛЕНИЕ",
+            Update => "",
+            Shoot => "СДЕЛАТЬ СНИМОК",
+        }
+    }
+}
+
+/// Значение ползунка: шаг 1 для осколков и градусов, 0.05 для остального.
+fn snap(item: Item, v: f32, (lo, hi): (f32, f32)) -> f32 {
+    let step = if matches!(item, Hue | Spokes) { 1.0 } else { 0.05 };
+    ((v / step).round() * step).clamp(lo, hi)
+}
+
+impl Launcher {
+    pub fn new(shot: (u32, u32), style: Style) -> Self {
+        Launcher {
+            demo: Demo::new(shot.0, shot.1, style),
+            shot,
+            now: 0.0,
+            mouse: [-1.0; 2],
+            focus: Shoot,
+            dragging: false,
+            mods: Modifiers::empty(),
+            capture: None,
+            note: None,
+        }
+    }
+
+    /// Показ начинается заново на другом снимке экрана.
+    pub fn set_shot(&mut self, shot: (u32, u32), style: Style) {
+        self.shot = shot;
+        self.demo = Demo::new(shot.0, shot.1, style);
+    }
+
+    fn under_mouse(&self) -> Option<Item> {
+        let [mx, my] = self.mouse;
+        ITEMS.into_iter().find(|i| {
+            let [x, y, w, h] = i.area();
+            mx >= x && mx < x + w && my >= y && my < y + h
+        })
+    }
+
+    pub fn move_mouse(&mut self, to: [f32; 2], s: &mut Settings) {
+        self.mouse = to;
+        if self.dragging {
+            self.drag(s);
+        } else if self.capture.is_none() {
+            self.focus = self.under_mouse().unwrap_or(self.focus);
+        }
+    }
+
+    fn drag(&mut self, s: &mut Settings) {
+        if let Some((v, range)) = self.focus.slider(&mut s.style) {
+            let k = clamp01((self.mouse[0] - self.focus.area()[0] - TRACK.0) / (TRACK.1 - TRACK.0));
+            *v = snap(self.focus, range.0 + (range.1 - range.0) * k, range);
+        }
+    }
+
+    pub fn press(&mut self, s: &mut Settings) -> Option<Action> {
+        self.note = None;
+        if self.capture.take().is_some() {
+            return Some(Action::StopCapture);
+        }
+        self.focus = self.under_mouse()?;
+        if self.focus.slider(&mut s.style).is_some() {
+            self.dragging = true;
+            self.drag(s);
+            return None;
+        }
+        self.activate(s)
+    }
+
+    pub fn release(&mut self) -> Option<Action> {
+        std::mem::take(&mut self.dragging).then_some(Action::Save)
+    }
+
+    pub fn blur(&mut self) -> Option<Action> {
+        self.mods = Modifiers::empty();
+        if self.capture.take().is_some() {
+            return Some(Action::StopCapture);
+        }
+        self.release()
+    }
+
+    pub fn set_modifiers(&mut self, mods: Modifiers) {
+        self.mods = mods;
+    }
+
+    fn activate(&mut self, s: &mut Settings) -> Option<Action> {
+        if let Some(v) = self.focus.toggle(s) {
+            *v = !*v;
+            return Some(Action::Save);
+        }
+        match self.focus {
+            Reset => {
+                s.style = Style::default();
+                Some(Action::Save)
+            }
+            Hotkey => {
+                self.capture = Some(Capture { held: None });
+                Some(Action::StartCapture)
+            }
+            Update => Some(Action::Update),
+            Shoot => Some(Action::Shoot),
+            _ => None,
+        }
+    }
+
+    pub fn key(&mut self, code: KeyCode, down: bool, s: &mut Settings) -> Option<Action> {
+        if self.capture.is_some() {
+            return self.capture_key(code, down);
+        }
+        if !down {
+            return None;
+        }
+        self.note = None;
+        let at = ITEMS.iter().position(|i| *i == self.focus).unwrap_or(0);
+        let step = match code {
+            KeyCode::ArrowDown => 1,
+            KeyCode::ArrowUp => ITEMS.len() - 1,
+            KeyCode::Tab if self.mods.contains(Modifiers::SHIFT) => ITEMS.len() - 1,
+            KeyCode::Tab => 1,
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                let side = if code == KeyCode::ArrowLeft { -1.0 } else { 1.0 };
+                let Some((v, range)) = self.focus.slider(&mut s.style) else {
+                    // На переключателе стрелки работают как Enter, на кнопках — никак.
+                    return if self.focus.toggle(s).is_some() { self.activate(s) } else { None };
+                };
+                let step = match self.focus {
+                    Hue => 10.0,
+                    Spokes => 1.0,
+                    _ => 0.05,
+                };
+                *v = snap(self.focus, *v + side * step, range);
+                return Some(Action::Save);
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => return self.activate(s),
+            KeyCode::Escape => return Some(Action::Close),
+            _ => return None,
+        };
+        self.focus = ITEMS[(at + step) % ITEMS.len()];
+        None
+    }
+
+    fn capture_key(&mut self, code: KeyCode, down: bool) -> Option<Action> {
+        use KeyCode::*;
+        if matches!(code, ControlLeft | ControlRight | ShiftLeft | ShiftRight | AltLeft | AltRight | SuperLeft | SuperRight) {
+            return None;
+        }
+        // О нажатии PrtScn Windows окну не сообщает, приходит только отпускание.
+        if down || code == PrintScreen {
+            self.note = None;
+            if code == Escape && self.mods.is_empty() {
+                self.capture = None;
+                return Some(Action::StopCapture);
+            }
+            let key = format!("{code:?}").parse::<HotKey>().ok();
+            let combo = key.map(|k| HotKey::new(Some(self.mods), k.key));
+            let checked = combo.ok_or("Эта клавиша не подходит").and_then(|k| check_hotkey(&k).map(|()| k));
+            match checked {
+                Ok(k) => self.capture = Some(Capture { held: Some(k) }),
+                Err(e) => self.note = Some(e.into()),
+            }
+        }
+        if down {
+            return None;
+        }
+        // Занимаем клавишу на отпускании: иначе удержание тут же сделает снимок.
+        let k = self.capture.as_ref()?.held?;
+        self.capture = None;
+        Some(Action::Bind(k))
+    }
+
+    /// Рисует окно размером `window` пикселей.
+    pub fn frame(
+        &mut self, g: &mut Gfx, dt: f32, window: [i32; 2], s: &Settings, active: Option<HotKey>,
+        state: &update::State,
+    ) {
+        self.now += dt;
+        g.begin();
+        g.view([0, 0, window[0], window[1]], SIZE);
+        g.look = s.style.look();
+        g.screen_pass(ScreenPass { mode: 1, time: self.now, wipe: 0.0, sel: [0.0; 4], ripple: [0.0, 0.0, 100.0] });
+
+        let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+        g.slab(id, -140.0, 0.0, 700.0, SIZE[1], 60.0, fade(CYAN, 0.9));
+        g.slab(id, -150.0, 0.0, 700.0, SIZE[1], 60.0, fade(INK, 0.93));
+        g.slab(id, -20.0, 24.0, 420.0, 84.0, 24.0, AZURE);
+        g.slab(id, -20.0, 18.0, 410.0, 84.0, 24.0, WHITE);
+        g.text(id, 40.0, 86.0, Face::Black, 78.0, "LUNASHOT", NAVY);
+        g.text(id, 426.0, 86.0, Face::Semi, 28.0, update::VERSION, CYAN);
+
+        for item in ITEMS {
+            self.draw_item(g, item, s, active, state);
+        }
+        let hint = self.note.as_deref().unwrap_or(if self.capture.is_some() {
+            "Нажми новое сочетание. Esc — оставить прежнее"
+        } else {
+            "Стрелки и Enter — управление   /   Esc — закрыть"
+        });
+        let (x, y) = (40.0, 648.0);
+        let hint = &fit(g, hint, 24.0, SIZE[0] - 2.0 * x);
+        if self.note.is_some() {
+            g.slab(id, x - 80.0, y - 27.0, g.text_width(Face::Semi, 24.0, hint) + 110.0, 38.0, 10.0, AZURE);
+        }
+        g.text(id, x, y, Face::Semi, 24.0, hint, WHITE);
+
+        // Живой показ: вписан в отведённое место с пропорциями монитора.
+        let (sw, sh) = (self.shot.0 as f32, self.shot.1 as f32);
+        let k = (STAGE[2] / sw).min(STAGE[3] / sh);
+        let (w, h) = (sw * k, sh * k);
+        let (x, y) = (STAGE[0] + (STAGE[2] - w) * 0.5, STAGE[1] + (STAGE[3] - h) * 0.5);
+        g.rect(x + 8.0, y + 8.0, x + w + 14.0, y + h + 14.0, AZURE);
+        g.rect(x - 4.0, y - 4.0, x + w + 4.0, y + h + 4.0, WHITE);
+        let px = window[1] as f32 / SIZE[1];
+        let snap = |v: f32| (v * px).round() as i32;
+        g.view([snap(x), window[1] - snap(y + h), snap(w), snap(h)], [sw, sh]);
+        self.demo.overlay.style = s.style;
+        if !self.demo.frame(g, dt) {
+            self.demo = Demo::new(self.shot.0, self.shot.1, s.style);
+        }
+    }
+
+    fn draw_item(&self, g: &mut Gfx, item: Item, s: &Settings, active: Option<HotKey>, state: &update::State) {
+        let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+        let [x, y, w, h] = item.area();
+        let lit = self.focus == item;
+        let (back, ink) = if lit { (WHITE, NAVY) } else { (fade(INK, if x > 500.0 { 0.9 } else { 0.0 }), WHITE) };
+        let base = y + h * 0.5 + 10.0;
+        let skew = h * 0.26;
+        let right = |g: &mut Gfx, px: f32, base: f32, t: &str| {
+            let at = x + w - 20.0 - g.text_width(Face::Black, px, t);
+            g.text(id, at, base, Face::Black, px, t, ink);
+        };
+        // Подложка: у выбранной строки — белая с лазурной тенью.
+        if lit {
+            g.slab(id, x + 6.0, y + 6.0, w - skew, h, skew, AZURE);
+        }
+        g.slab(id, x, y, w - skew, h, skew, back);
+
+        let mut copy = s.clone();
+        if let Some((v, (lo, hi))) = item.slider(&mut copy.style) {
+            g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), ink);
+            let (v, k) = (*v, (*v - lo) / (hi - lo));
+            let (x0, x1, m) = (x + TRACK.0, x + TRACK.1, y + h * 0.5);
+            if item == Hue {
+                const N: usize = 36;
+                let look = g.look;
+                for i in 0..N {
+                    let at = |i: usize| x0 + (x1 - x0) * i as f32 / N as f32;
+                    g.look = Look::new(i as f32 / N as f32 * 360.0, 1.0, 0.0, false);
+                    g.rect(at(i), m - 5.0, at(i + 1), m + 5.0, AZURE);
+                }
+                g.look = look;
+            } else {
+                g.rect(x0, m - 3.0, x1, m + 3.0, fade(AZURE, 0.45));
+                g.rect(x0, m - 3.0, x0 + (x1 - x0) * k, m + 3.0, AZURE);
+            }
+            g.slab(id, x0 + (x1 - x0) * k - 7.0, m - 13.0, 10.0, 26.0, 6.0, ink);
+            let text = match item {
+                Hue => format!("{v:.0}°"),
+                Speed => format!("{v:.2}×"),
+                Spokes => format!("{v:.0}"),
+                _ => format!("{:.0}%", v * 100.0),
+            };
+            return right(g, 27.0, base, &text);
+        }
+        if let Some(on) = item.toggle(&mut copy).map(|v| *v) {
+            g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), ink);
+            right(g, 27.0, base, if on { "ВКЛ" } else { "ВЫКЛ" });
+            g.slab(id, x + w - 112.0, y + 11.0, 18.0, h - 22.0, 6.0, ink);
+            if !on {
+                g.slab(id, x + w - 109.0, y + 13.5, 13.0, h - 27.0, 4.5, if lit { WHITE } else { INK });
+            }
+            return;
+        }
+        match item {
+            Hotkey => {
+                g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), ink);
+                let (text, k) = match &self.capture {
+                    // Мигает, пока ждёт нажатия.
+                    Some(c) => (
+                        c.held.map_or_else(|| modifiers_name(self.mods) + "...", |k| hotkey_name(&k)),
+                        0.6 + 0.4 * (self.now * 6.0).sin(),
+                    ),
+                    None => (active.map_or("нет".into(), |k| hotkey_name(&k)), 1.0),
+                };
+                let text = text.to_uppercase();
+                let px = 34.0;
+                let tw = g.text_width(Face::Black, px, &text);
+                g.slab(id, x + w - tw - 64.0, y + 7.0, tw + 36.0, h - 14.0, 11.0, fade(AZURE, k));
+                g.text(id, x + w - tw - 40.0, base + 2.0, Face::Black, px, &text, WHITE);
+            }
+            Update => {
+                use update::State::*;
+                let (text, button) = match state {
+                    Idle => ("Новые версии с GitHub".into(), "ПРОВЕРИТЬ"),
+                    Checking => ("Проверяю...".into(), "ЖДИ"),
+                    Latest => ("Новых версий нет".into(), "ПРОВЕРИТЬ"),
+                    Available(v) => (format!("Вышла версия {v}"), "ОБНОВИТЬ"),
+                    Loading(p) => (format!("Загрузка: {p}%"), "ЖДИ"),
+                    Ready(v) => (format!("Готова версия {v}"), "ПЕРЕЗАПУСТИТЬ"),
+                    Failed(_) => ("Не получилось".into(), "ПОВТОРИТЬ"),
+                };
+                let tw = g.text_width(Face::Black, 27.0, button);
+                g.text(id, x + (w - tw) * 0.5, base, Face::Black, 27.0, button, ink);
+                let left = AutoUpdate.area()[0];
+                g.slab(id, left, y, x - left - 22.0, h, skew, fade(INK, 0.9));
+                g.text(id, left + 24.0, base - 2.0, Face::Semi, 24.0, &text, CYAN);
+            }
+            Shoot => {
+                let tw = g.text_width(Face::Black, 52.0, item.label());
+                g.text(id, x + (w - tw) * 0.5, y + h * 0.5 + 18.0, Face::Black, 52.0, item.label(), ink);
+            }
+            _ => g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), if lit { NAVY } else { CYAN }),
+        }
+    }
+}
+
+/// Обрезает строку с многоточием, чтобы она уместилась по ширине.
+fn fit(g: &Gfx, s: &str, px: f32, width: f32) -> String {
+    if g.text_width(Face::Semi, px, s) <= width {
+        return s.into();
+    }
+    let mut out: String = s.into();
+    while !out.is_empty() && g.text_width(Face::Semi, px, &out) + g.text_width(Face::Semi, px, "...") > width {
+        out.pop();
+    }
+    out + "..."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use global_hotkey::hotkey::Code;
+
+    fn launcher() -> (Launcher, Settings) {
+        (Launcher::new((1920, 1080), Style::default()), Settings::default())
+    }
+    fn click(l: &mut Launcher, s: &mut Settings, item: Item) -> Option<Action> {
+        let [x, y, w, h] = item.area();
+        l.move_mouse([x + w * 0.5, y + h * 0.5], s);
+        l.press(s).or(l.release())
+    }
+
+    #[test]
+    fn items_fit_the_window_and_do_not_overlap() {
+        for (n, a) in ITEMS.iter().enumerate() {
+            let [x, y, w, h] = a.area();
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= SIZE[0] && y + h <= SIZE[1], "{a:?}");
+            for b in &ITEMS[n + 1..] {
+                let [p, q, r, t] = b.area();
+                assert!(x + w <= p || p + r <= x || y + h <= q || q + t <= y, "{a:?} и {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn toggles_sliders_and_reset() {
+        let (mut l, mut s) = launcher();
+        assert_eq!(click(&mut l, &mut s, Flash), Some(Action::Save));
+        assert!(!s.style.flash);
+
+        click(&mut l, &mut s, Speed);
+        l.press(&mut s);
+        l.move_mouse([5000.0, 0.0], &mut s); // за край окна
+        assert_eq!(s.style.speed, Style::SPEED.1);
+        assert_eq!(l.release(), Some(Action::Save));
+        l.move_mouse([0.0, 0.0], &mut s);
+        assert_eq!(s.style.speed, Style::SPEED.1, "кнопка уже отпущена");
+        assert_eq!(l.key(KeyCode::ArrowLeft, true, &mut s), Some(Action::Save));
+        assert!((s.style.speed - 2.45).abs() < 1e-4);
+
+        s.auto_update = false;
+        click(&mut l, &mut s, Reset);
+        assert_eq!(s, Settings { auto_update: false, ..Settings::default() });
+    }
+
+    #[test]
+    fn hotkey_is_bound_on_release() {
+        let (mut l, mut s) = launcher();
+        assert_eq!(click(&mut l, &mut s, Hotkey), Some(Action::StartCapture));
+        assert_eq!(l.key(KeyCode::KeyS, true, &mut s), None);
+        assert!(l.note.is_some(), "буква без модификатора");
+        assert_eq!(l.key(KeyCode::KeyS, false, &mut s), None);
+        l.set_modifiers(Modifiers::CONTROL);
+        assert_eq!(l.key(KeyCode::ControlLeft, true, &mut s), None);
+        assert_eq!(l.key(KeyCode::KeyS, true, &mut s), None);
+        l.set_modifiers(Modifiers::empty()); // Ctrl отпустили раньше буквы
+        let want = HotKey::new(Some(Modifiers::CONTROL), Code::KeyS);
+        assert_eq!(l.key(KeyCode::KeyS, false, &mut s), Some(Action::Bind(want)));
+    }
+
+    #[test]
+    fn print_screen_comes_without_a_press() {
+        let (mut l, mut s) = launcher();
+        click(&mut l, &mut s, Hotkey);
+        let want = HotKey::new(None, Code::PrintScreen);
+        assert_eq!(l.key(KeyCode::PrintScreen, false, &mut s), Some(Action::Bind(want)));
+    }
+
+    #[test]
+    fn capture_can_be_cancelled() {
+        for how in 0..3 {
+            let (mut l, mut s) = launcher();
+            click(&mut l, &mut s, Hotkey);
+            let got = match how {
+                0 => l.key(KeyCode::Escape, true, &mut s),
+                1 => l.press(&mut s),
+                _ => l.blur(),
+            };
+            assert_eq!(got, Some(Action::StopCapture));
+            assert_eq!(l.key(KeyCode::F9, true, &mut s), None);
+            assert_eq!(l.key(KeyCode::F9, false, &mut s), None);
+        }
+    }
+}

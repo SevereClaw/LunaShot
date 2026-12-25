@@ -1,14 +1,15 @@
 //! Сценарий оверлея: выбор области и анимация снимка.
 use crate::capture::Rect;
-use crate::gfx::{fade, Color, Face, Fill, Gfx, ScreenPass, Xf};
+use crate::gfx::{fade, Color, Face, Fill, Gfx, Look, ScreenPass, Xf};
+use crate::settings::Style;
 use chrono::{Datelike, Local, Utc};
 
-const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
-const INK: Color = [0.008, 0.024, 0.11, 1.0];
-const NAVY: Color = [0.01, 0.07, 0.36, 1.0];
-const AZURE: Color = [0.05, 0.60, 1.0, 1.0];
-const CYAN: Color = [0.55, 0.94, 1.0, 1.0];
-const RED: Color = [0.93, 0.07, 0.25, 1.0];
+pub const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
+pub const INK: Color = [0.008, 0.024, 0.11, 1.0];
+pub const NAVY: Color = [0.01, 0.07, 0.36, 1.0];
+pub const AZURE: Color = [0.05, 0.60, 1.0, 1.0];
+pub const CYAN: Color = [0.55, 0.94, 1.0, 1.0];
+pub const RED: Color = [0.93, 0.07, 0.25, 1.0];
 
 const OPEN: f32 = 0.42; // шторка при открытии
 const CANCEL: f32 = 0.22;
@@ -18,7 +19,7 @@ const LEAVE: f32 = 0.5; // длительность возврата
 const RESULT_LIMIT: f32 = 15.0; // дольше сохранение не ждём
 const CLICK_SLOP: f32 = 5.0;
 
-fn clamp01(x: f32) -> f32 {
+pub fn clamp01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
 /// Доля пути от `from` длиной `len`.
@@ -94,10 +95,11 @@ pub struct Overlay {
     hud: f32,
     phase: Phase,
     hint: String,
+    pub style: Style,
 }
 
 impl Overlay {
-    pub fn new(w: u32, h: u32, mouse: [f32; 2], hint: String) -> Self {
+    pub fn new(w: u32, h: u32, mouse: [f32; 2], hint: String, style: Style) -> Self {
         Overlay {
             w: w as f32,
             h: h as f32,
@@ -107,6 +109,7 @@ impl Overlay {
             hud: 1.0,
             phase: Phase::Select,
             hint,
+            style,
         }
     }
 
@@ -143,10 +146,11 @@ impl Overlay {
         }
     }
 
-    pub fn set_status(&mut self, status: Status) {
-        if let Phase::Taken(t) = &mut self.phase {
-            t.status = Some((self.now - t.at, status));
-        }
+    /// `false` — показать итог негде: анимация выключена или уже закончилась.
+    pub fn set_status(&mut self, status: Status) -> bool {
+        let Phase::Taken(t) = &mut self.phase else { return false };
+        t.status = Some((self.now - t.at, status));
+        true
     }
 
     fn skip(&mut self) {
@@ -171,11 +175,15 @@ impl Overlay {
     }
 
     fn take(&mut self, rect: Rect) -> Rect {
+        if !self.style.animation {
+            self.phase = Phase::Cancel(self.now);
+            return rect;
+        }
         let c = [rect.x as f32 + rect.w as f32 * 0.5, rect.y as f32 + rect.h as f32 * 0.5];
         self.phase = Phase::Taken(Taken {
             at: self.now,
             rect,
-            shards: shatter(c, self.w, self.h),
+            shards: shatter(c, self.w, self.h, self.style.spokes.round() as usize),
             status: None,
             skipped: None,
         });
@@ -184,7 +192,9 @@ impl Overlay {
 
     /// Рисует кадр. `false` — оверлей пора закрыть.
     pub fn frame(&mut self, g: &mut Gfx, dt: f32) -> bool {
+        let dt = dt * self.style.speed;
         self.now += dt;
+        g.look = self.style.look();
         let target = if self.drag.is_some() { 0.0 } else { 1.0 };
         self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
         match &self.phase {
@@ -299,11 +309,13 @@ impl Overlay {
         let (w, h) = (self.w, self.h);
 
         // Анимация не уходит, пока файл не записан и плашку не успели прочесть.
+        // Время на чтение ошибки и ожидание файла от скорости анимации не зависит.
+        let real = self.style.speed;
         let leave_at = match (&s.status, s.skipped) {
-            (Some((at, st)), None) => HOLD.max(at + if st.ok { 1.0 } else { 3.5 }),
+            (Some((at, st)), None) => HOLD.max(at + if st.ok { 1.0 } else { 3.5 * real }),
             (Some((at, st)), Some(skip)) if st.ok => skip.max(*at),
-            (Some((at, _)), Some(skip)) => skip.max(at + 1.5),
-            (None, _) => RESULT_LIMIT,
+            (Some((at, _)), Some(skip)) => skip.max(at + 1.5 * real),
+            (None, _) => RESULT_LIMIT * real,
         };
         let leave = span(t, leave_at, LEAVE);
         let exit = in_out(leave);
@@ -317,7 +329,9 @@ impl Overlay {
             ripple: [c[0], c[1], (t - BURST).max(0.0)],
         });
 
-        self.draw_band(g, t, u);
+        if self.style.band {
+            self.draw_band(g, t, u);
+        }
         for shard in &s.shards {
             draw_shard(g, shard, t, w, h, u);
         }
@@ -338,7 +352,7 @@ impl Overlay {
 
         // Вспышка.
         let flash = 0.9 * (1.0 - span(t, 0.0, 0.09)) + 0.75 * bump(t, BURST, 0.2);
-        if flash > 0.0 {
+        if self.style.flash && flash > 0.0 {
             g.rect(0.0, 0.0, w, h, fade(WHITE, flash));
         }
         g.flush();
@@ -442,17 +456,21 @@ fn draw_caption(g: &mut Gfx, t: f32, leave: f32, s: &Status, h: f32, u: f32) {
     let dw = g.text_width(Face::Semi, 34.0, &s.detail);
     let accent = if s.ok { AZURE } else { RED };
     let slide = mix(-(tw + 500.0), 0.0, k);
+    let look = g.look;
+    if !s.ok {
+        g.look = Look::PLAIN; // красный остаётся красным при любом оттенке
+    }
     g.slab(xf, -120.0 + slide * 1.25, -118.0, tw + 360.0, 140.0, 42.0, accent);
     g.slab(xf, -120.0 + slide, -134.0, tw + 320.0, 140.0, 42.0, WHITE);
     g.text(xf, 110.0 + slide, -22.0, Face::Black, 124.0, &s.title, if s.ok { NAVY } else { RED });
+    g.look = look;
     let slide2 = mix(-(dw + 500.0), 0.0, k2);
     g.slab(xf, -120.0 + slide2, 14.0, dw + 290.0, 54.0, 16.0, INK);
     g.text(xf, 114.0 + slide2, 53.0, Face::Semi, 34.0, &s.detail, CYAN);
 }
 
 /// Колет экран на осколки: радиальные трещины плюс неровные кольца.
-fn shatter(c: [f32; 2], w: f32, h: f32) -> Vec<Shard> {
-    const SPOKES: usize = 15;
+fn shatter(c: [f32; 2], w: f32, h: f32, spokes: usize) -> Vec<Shard> {
     const RINGS: [f32; 7] = [0.0, 0.055, 0.14, 0.26, 0.42, 0.64, 1.0];
     let mut rng = Rng(0x9E37_79B9 ^ ((c[0] as u32) << 12) ^ c[1] as u32);
     let reach = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
@@ -463,9 +481,9 @@ fn shatter(c: [f32; 2], w: f32, h: f32) -> Vec<Shard> {
     let mut grid = Vec::new();
     for (i, r) in RINGS.iter().enumerate() {
         let last = i == RINGS.len() - 1;
-        let row: Vec<[f32; 2]> = (0..SPOKES)
+        let row: Vec<[f32; 2]> = (0..spokes)
             .map(|k| {
-                let a = (k as f32 + rng.range(-0.32, 0.32)) / SPOKES as f32 * std::f32::consts::TAU;
+                let a = (k as f32 + rng.range(-0.32, 0.32)) / spokes as f32 * std::f32::consts::TAU;
                 // Внешнее кольцо заведомо за экраном даже посередине между лучами.
                 let rr = if last { reach * 1.3 } else { reach * r * rng.range(0.8, 1.2) };
                 [c[0] + a.cos() * rr, c[1] + a.sin() * rr]
@@ -476,15 +494,18 @@ fn shatter(c: [f32; 2], w: f32, h: f32) -> Vec<Shard> {
 
     let mut shards = Vec::new();
     for i in 0..RINGS.len() - 1 {
-        for k in 0..SPOKES {
-            let n = (k + 1) % SPOKES;
+        for k in 0..spokes {
+            let n = (k + 1) % spokes;
             let (a, b, d, e) = (grid[i][k], grid[i][n], grid[i + 1][n], grid[i + 1][k]);
             let tris: Vec<[[f32; 2]; 3]> = if i == 0 {
                 vec![[a, d, e]]
-            } else if rng.next() < 0.5 {
-                vec![[a, b, d], [a, d, e]]
             } else {
-                vec![[a, b, e], [b, d, e]]
+                // Диагональ случайная, но у вогнутого куска годится только одна:
+                // с другой треугольники вывернутся и лягут друг на друга.
+                let halves = [[[a, b, d], [a, d, e]], [[a, b, e], [b, d, e]]];
+                let pick = (rng.next() >= 0.5) as usize;
+                let good = |h: [[[f32; 2]; 3]; 2]| turn(h[0]) * turn(h[1]) > 0.0;
+                halves[if good(halves[pick]) { pick } else { 1 - pick }].to_vec()
             };
             for tri in tris {
                 let pts = clip(tri.to_vec(), w, h);
@@ -517,6 +538,11 @@ fn shatter(c: [f32; 2], w: f32, h: f32) -> Vec<Shard> {
         }
     }
     shards
+}
+
+/// Удвоенная площадь треугольника; знак — направление обхода.
+fn turn([a, b, c]: [[f32; 2]; 3]) -> f32 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 /// Обрезка многоугольника по границам экрана (Сазерленд — Ходжман).
@@ -620,7 +646,7 @@ mod tests {
     use super::*;
 
     fn overlay() -> Overlay {
-        Overlay::new(1920, 1080, [0.0, 0.0], String::new())
+        Overlay::new(1920, 1080, [0.0, 0.0], String::new(), Style::default())
     }
 
     #[test]
@@ -656,6 +682,16 @@ mod tests {
     }
 
     #[test]
+    fn without_animation_the_shot_is_still_taken() {
+        let mut o = overlay();
+        o.style.animation = false;
+        assert_eq!(o.take_full(), Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+        assert!(matches!(o.phase, Phase::Cancel(_)));
+        let status = Status { ok: false, title: String::new(), detail: String::new() };
+        assert!(!o.set_status(status), "ошибку должен показать кто-то другой");
+    }
+
+    #[test]
     fn cancel_during_drag_takes_nothing() {
         let mut o = overlay();
         o.press();
@@ -666,8 +702,9 @@ mod tests {
 
     #[test]
     fn shards_cover_the_whole_screen() {
-        for c in [[960.0, 540.0], [0.0, 0.0], [1900.0, 30.0], [5.0, 1079.0]] {
-            let area: f32 = shatter(c, 1920.0, 1080.0)
+        let centers = [[960.0, 540.0], [0.0, 0.0], [1900.0, 30.0], [5.0, 1079.0]];
+        for (c, spokes) in centers.iter().flat_map(|c| (9..=27).map(|n| (*c, n))) {
+            let area: f32 = shatter(c, 1920.0, 1080.0, spokes)
                 .iter()
                 .map(|s| {
                     let p = &s.pts;
@@ -682,7 +719,7 @@ mod tests {
                 })
                 .sum();
             let full = 1920.0 * 1080.0;
-            assert!((area / full - 1.0).abs() < 0.01, "центр {c:?}: покрыто {}", area / full);
+            assert!((area / full - 1.0).abs() < 0.01, "центр {c:?}, лучей {spokes}: покрыто {}", area / full);
         }
     }
 

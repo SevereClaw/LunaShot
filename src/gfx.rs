@@ -8,6 +8,40 @@ pub fn fade(c: Color, a: f32) -> Color {
     [c[0], c[1], c[2], c[3] * a.clamp(0.0, 1.0)]
 }
 
+/// Общий вид картинки: поворот цвета и детали воды.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    tint: [[f32; 3]; 3],
+    water: f32,
+    bubbles: f32,
+}
+
+impl Look {
+    /// Цвета как есть.
+    pub const PLAIN: Look = Look {
+        tint: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        water: 1.0,
+        bubbles: 1.0,
+    };
+
+    /// Матрица hue-rotate из CSS: яркость сохраняется, поэтому текст остаётся читаемым.
+    pub fn new(hue: f32, saturation: f32, water: f32, bubbles: bool) -> Self {
+        let (sin, cos) = hue.to_radians().sin_cos();
+        let (s, c) = (sin * saturation, cos * saturation);
+        let tint = [
+            [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+            [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+            [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+        ];
+        Look { tint, water, bubbles: bubbles as i32 as f32 }
+    }
+
+    fn apply(&self, c: Color) -> Color {
+        let row = |r: [f32; 3]| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]).clamp(0.0, 1.0);
+        [row(self.tint[0]), row(self.tint[1]), row(self.tint[2]), c[3]]
+    }
+}
+
 /// Аффинное преобразование: масштаб, поворот, сдвиг.
 #[derive(Clone, Copy)]
 pub struct Xf {
@@ -76,8 +110,11 @@ pub struct Gfx {
     glyphs: HashMap<(Face, char, u32), Glyph>,
     fonts: [fontdue::Font; 2],
     verts: Vec<f32>,
-    pub w: f32,
-    pub h: f32,
+    /// Вид, с которым рисуются следующие фигуры.
+    pub look: Look,
+    density: f32, // пикселей окна на единицу координат
+    w: f32,
+    h: f32,
 }
 
 unsafe fn program(gl: &glow::Context, vs: &str, fs: &str) -> Result<glow::Program, String> {
@@ -164,6 +201,8 @@ impl Gfx {
                 glyphs: HashMap::new(),
                 fonts,
                 verts: Vec::new(),
+                look: Look::PLAIN,
+                density: 1.0,
                 w: 1.0,
                 h: 1.0,
             })
@@ -171,7 +210,6 @@ impl Gfx {
     }
 
     pub fn set_shot(&mut self, bgra: &[u8], w: u32, h: u32) {
-        (self.w, self.h) = (w as f32, h as f32);
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.shot));
             self.gl.tex_image_2d(
@@ -188,11 +226,18 @@ impl Gfx {
         self.verts = Vec::new();
     }
 
-    /// Начало кадра. `bottom` — лишние строки окна под изображением.
-    pub fn begin(&mut self, bottom: i32) {
+    /// Область окна `[x, y от нижнего края, w, h]` в пикселях, где рисуется сцена размером `size`.
+    pub fn view(&mut self, area: [i32; 4], size: [f32; 2]) {
+        self.flush();
+        [self.w, self.h] = size;
+        self.density = area[3] as f32 / size[1];
+        unsafe { self.gl.viewport(area[0], area[1], area[2], area[3]) }
+    }
+
+    /// Начало кадра.
+    pub fn begin(&mut self) {
         self.verts.clear();
         unsafe {
-            self.gl.viewport(0, bottom, self.w as i32, self.h as i32);
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
         }
@@ -210,12 +255,20 @@ impl Gfx {
             gl.uniform_1_f32(u("u_wipe").as_ref(), p.wipe);
             gl.uniform_4_f32_slice(u("u_sel").as_ref(), &p.sel);
             gl.uniform_3_f32_slice(u("u_ripple").as_ref(), &p.ripple);
+            self.set_look(self.screen);
+            gl.uniform_1_f32(u("u_water").as_ref(), self.look.water);
+            gl.uniform_1_f32(u("u_bubbles").as_ref(), self.look.bubbles);
             gl.uniform_1_i32(u("u_shot").as_ref(), 0);
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.shot));
             gl.bind_vertex_array(Some(self.empty_vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
+    }
+
+    unsafe fn set_look(&self, program: glow::Program) {
+        let at = self.gl.get_uniform_location(program, "u_tint");
+        self.gl.uniform_matrix_3_f32_slice(at.as_ref(), true, self.look.tint.as_flattened());
     }
 
     /// Отправляет накопленные фигуры на видеокарту.
@@ -228,6 +281,7 @@ impl Gfx {
             gl.use_program(Some(self.shape));
             let u = |n: &str| gl.get_uniform_location(self.shape, n);
             gl.uniform_2_f32(u("u_res").as_ref(), self.w, self.h);
+            self.set_look(self.shape);
             gl.uniform_1_i32(u("u_shot").as_ref(), 0);
             gl.uniform_1_i32(u("u_glyphs").as_ref(), 1);
             gl.active_texture(glow::TEXTURE1);
@@ -245,6 +299,7 @@ impl Gfx {
     }
 
     pub fn vertex(&mut self, p: [f32; 3], uv: [f32; 2], c: Color, fill: Fill) {
+        let c = if matches!(fill, Fill::Solid | Fill::Glyph) { self.look.apply(c) } else { c };
         self.verts.extend_from_slice(&[
             p[0], p[1], p[2], uv[0], uv[1], c[0], c[1], c[2], c[3], fill as i32 as f32,
         ]);
@@ -334,7 +389,7 @@ impl Gfx {
 
     /// Текст от точки (x, y) на базовой линии в координатах `xf`.
     pub fn text(&mut self, xf: Xf, x: f32, y: f32, face: Face, px: f32, s: &str, c: Color) {
-        let raster = px.min(MAX_GLYPH_PX).round().max(1.0);
+        let raster = (px * self.density).min(MAX_GLYPH_PX).round().max(1.0);
         let k = px / raster;
         let mut pen = x;
         for ch in s.chars() {
@@ -371,5 +426,22 @@ impl Gfx {
 
     pub fn finish(&self) {
         unsafe { self.gl.finish() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_look_keeps_colors_and_any_look_keeps_white() {
+        let near = |a: Color, b: Color| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let azure = [0.05, 0.60, 1.0, 0.5];
+        assert!(near(Look::new(0.0, 1.0, 1.0, true).apply(azure), azure));
+        for hue in [40.0, 180.0, 300.0] {
+            assert!(near(Look::new(hue, 1.5, 1.0, true).apply([1.0; 4]), [1.0; 4]));
+        }
+        let [r, g, b, _] = Look::new(77.0, 0.0, 1.0, true).apply(azure);
+        assert!((r - g).abs() < 1e-3 && (g - b).abs() < 1e-3);
     }
 }
