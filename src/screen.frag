@@ -1,6 +1,7 @@
 in vec2 v_px;
 out vec4 o;
 uniform vec2 u_res;
+uniform vec2 u_from;      // точка снимка в начале координат
 uniform float u_time;
 uniform int u_mode;      // 0 выбор области, 1 водная сцена, 2 шторка возврата
 uniform float u_wipe;    // 0..1
@@ -86,7 +87,7 @@ vec3 ocean() {
 
 void main() {
     // При показе один к одному это ровно пиксель снимка, в уменьшенном окне — сглаженный.
-    vec3 shot = texture(u_shot, v_px / u_res).rgb;
+    vec3 shot = texture(u_shot, (v_px + u_from) / vec2(textureSize(u_shot, 0))).rgb;
     if (u_mode == 0) o = vec4(selecting(shot), 1.0);
     else if (u_mode == 1) o = vec4(ocean(), 1.0);
     else {

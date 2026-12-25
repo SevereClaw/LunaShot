@@ -113,6 +113,8 @@ pub struct Gfx {
     /// Вид, с которым рисуются следующие фигуры.
     pub look: Look,
     density: f32, // пикселей окна на единицу координат
+    tex: [f32; 2], // размер снимка
+    from: [f32; 2], // какая точка снимка лежит в начале координат
     w: f32,
     h: f32,
 }
@@ -203,6 +205,8 @@ impl Gfx {
                 verts: Vec::new(),
                 look: Look::PLAIN,
                 density: 1.0,
+                tex: [1.0; 2],
+                from: [0.0; 2],
                 w: 1.0,
                 h: 1.0,
             })
@@ -210,6 +214,7 @@ impl Gfx {
     }
 
     pub fn set_shot(&mut self, bgra: &[u8], w: u32, h: u32) {
+        self.tex = [w as f32, h as f32];
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.shot));
             self.gl.tex_image_2d(
@@ -227,11 +232,23 @@ impl Gfx {
     }
 
     /// Область окна `[x, y от нижнего края, w, h]` в пикселях, где рисуется сцена размером `size`.
-    pub fn view(&mut self, area: [i32; 4], size: [f32; 2]) {
+    /// `from` — точка снимка, с которой сцена начинается.
+    pub fn view(&mut self, area: [i32; 4], size: [f32; 2], from: [f32; 2]) {
         self.flush();
+        self.from = from;
         [self.w, self.h] = size;
         self.density = area[3] as f32 / size[1];
         unsafe { self.gl.viewport(area[0], area[1], area[2], area[3]) }
+    }
+
+    /// Координаты текстуры для точки сцены.
+    pub fn shot_uv(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [(x + self.from[0]) / self.tex[0], (y + self.from[1]) / self.tex[1]]
+    }
+
+    /// Наибольшая сторона снимка, которую примет видеокарта.
+    pub fn max_shot(&self) -> u32 {
+        unsafe { self.gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) as u32 }
     }
 
     /// Начало кадра.
@@ -250,6 +267,7 @@ impl Gfx {
             gl.use_program(Some(self.screen));
             let u = |n: &str| gl.get_uniform_location(self.screen, n);
             gl.uniform_2_f32(u("u_res").as_ref(), self.w, self.h);
+            gl.uniform_2_f32(u("u_from").as_ref(), self.from[0], self.from[1]);
             gl.uniform_1_f32(u("u_time").as_ref(), p.time);
             gl.uniform_1_i32(u("u_mode").as_ref(), p.mode);
             gl.uniform_1_f32(u("u_wipe").as_ref(), p.wipe);

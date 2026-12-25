@@ -15,6 +15,7 @@ pub struct Style {
     pub flash: bool,
     pub band: bool,
     pub bubbles: bool,
+    pub elsewhere: bool, // итог снимка — на соседнем мониторе
 }
 
 impl Style {
@@ -41,6 +42,7 @@ impl Default for Style {
             flash: true,
             band: true,
             bubbles: true,
+            elsewhere: true,
         }
     }
 }
@@ -84,9 +86,9 @@ impl Settings {
         let s = &self.style;
         format!(
             "hotkey = {}\nauto_update = {}\nhue = {}\nsaturation = {}\nspeed = {}\nwater = {}\n\
-             spokes = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\n",
+             spokes = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\nelsewhere = {}\n",
             self.hotkey, self.auto_update, s.hue, s.saturation, s.speed, s.water, s.spokes,
-            s.animation, s.flash, s.band, s.bubbles,
+            s.animation, s.flash, s.band, s.bubbles, s.elsewhere,
         )
     }
 
@@ -120,6 +122,7 @@ impl Settings {
                 "flash" => flag(&mut s.flash, v),
                 "band" => flag(&mut s.band, v),
                 "bubbles" => flag(&mut s.bubbles, v),
+                "elsewhere" => flag(&mut s.elsewhere, v),
                 _ => {}
             }
         }
@@ -196,6 +199,7 @@ mod tests {
                 flash: false,
                 band: false,
                 bubbles: false,
+                elsewhere: false,
             },
             hotkey: HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit4),
             auto_update: false,

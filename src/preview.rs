@@ -1,6 +1,6 @@
 //! Предпросмотр для разработки: проигрывает сценарий на картинке и пишет кадры в PNG.
 //! `lunashot --preview фон.png папка [fps]`
-use crate::{gfx::Gfx, output, scene::{Overlay, Status}, settings::Style};
+use crate::{capture::Rect, gfx::Gfx, output, scene::{Overlay, Status}, settings::Style};
 use std::{fs::File, path::PathBuf};
 use winit::window::Window;
 
@@ -41,7 +41,7 @@ fn load(path: &PathBuf) -> Result<(Vec<u8>, u32, u32), String> {
 /// Показательный снимок: курсор сам выделяет область и отпускает кнопку.
 pub struct Demo {
     pub overlay: Overlay,
-    size: [f32; 2],
+    screen: Rect,
     now: f32,
     pressed: bool,
     taken: bool,
@@ -49,12 +49,11 @@ pub struct Demo {
 }
 
 impl Demo {
-    pub fn new(w: u32, h: u32, style: Style) -> Self {
-        let size = [w as f32, h as f32];
+    pub fn new(screen: Rect, style: Style) -> Self {
         let hint = "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА   /   PRTSCN — СНОВА".into();
         Demo {
-            overlay: Overlay::new(w, h, [size[0] * 0.5, size[1] * 0.5], hint, style),
-            size,
+            overlay: Overlay::new(vec![screen], screen.center(), hint, style),
+            screen,
             now: 0.0,
             pressed: false,
             taken: false,
@@ -62,11 +61,12 @@ impl Demo {
         }
     }
 
-    /// `false` — показ закончился.
-    pub fn frame(&mut self, g: &mut Gfx, dt: f32) -> bool {
+    /// `area` — место показа в окне. `false` — показ закончился.
+    pub fn frame(&mut self, g: &mut Gfx, dt: f32, area: [i32; 4]) -> bool {
         self.now += dt * self.overlay.style.speed;
         let t = self.now;
-        let at = |x: f32, y: f32| [self.size[0] * x, self.size[1] * y];
+        let r = self.screen;
+        let at = |x: f32, y: f32| [r.x as f32 + r.w as f32 * x, r.y as f32 + r.h as f32 * y];
         let (middle, from, to) = (at(0.5, 0.5), at(0.24, 0.20), at(0.70, 0.72));
         let lerp = |a: [f32; 2], b: [f32; 2], t: f32| {
             let k = t.clamp(0.0, 1.0);
@@ -91,20 +91,19 @@ impl Demo {
                 detail: "Lunashot\\2026-12-25_00-00-00.png   +   в буфере обмена".into(),
             });
         }
-        o.frame(g, dt)
+        o.frame(g, dt, |_| area)
     }
 }
 
 pub fn run(args: Args, window: &Window, g: &mut Gfx) -> Result<(), String> {
     let (bgra, w, h) = load(&args.image)?;
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
-    crate::place(window, &crate::capture::Shot { x: 0, y: 0, w, h, bgra: Vec::new() });
+    crate::place(window, &crate::capture::Shot { x: 0, y: 0, w, h, bgra: Vec::new(), screens: Vec::new() });
     g.set_shot(&bgra, w, h);
-    g.view([0, 0, w as i32, h as i32], [w as f32, h as f32]);
-    let mut demo = Demo::new(w, h, Style::default());
+    let mut demo = Demo::new(Rect { x: 0, y: 0, w, h }, Style::default());
     for n in 0.. {
         g.begin();
-        let alive = demo.frame(g, if n == 0 { 0.0 } else { 1.0 / args.fps });
+        let alive = demo.frame(g, if n == 0 { 0.0 } else { 1.0 / args.fps }, [0, 0, w as i32, h as i32]);
         let px = g.read_frame(0);
         let f = File::create(args.out.join(format!("{n:04}.png"))).map_err(|e| e.to_string())?;
         output::write_png(f, &px, w, h)?;

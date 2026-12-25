@@ -75,6 +75,7 @@ pub struct Status {
 struct Taken {
     at: f32,
     rect: Rect,
+    stage: Rect, // монитор, на котором играет анимация
     shards: Vec<Shard>,
     status: Option<(f32, Status)>,
     skipped: Option<f32>,
@@ -86,9 +87,9 @@ enum Phase {
     Taken(Taken),
 }
 
+/// Координаты — пиксели общего снимка, на котором могут быть несколько мониторов.
 pub struct Overlay {
-    w: f32,
-    h: f32,
+    screens: Vec<Rect>,
     now: f32,
     pub mouse: [f32; 2],
     drag: Option<[f32; 2]>,
@@ -99,10 +100,10 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(w: u32, h: u32, mouse: [f32; 2], hint: String, style: Style) -> Self {
+    pub fn new(screens: Vec<Rect>, mouse: [f32; 2], hint: String, style: Style) -> Self {
+        assert!(!screens.is_empty());
         Overlay {
-            w: w as f32,
-            h: h as f32,
+            screens,
             now: 0.0,
             mouse,
             drag: None,
@@ -124,15 +125,33 @@ impl Overlay {
     pub fn release(&mut self) -> Option<Rect> {
         let from = self.drag.take()?;
         let far = (self.mouse[0] - from[0]).abs().max((self.mouse[1] - from[1]).abs());
-        let rect = if far < CLICK_SLOP { self.full() } else { self.selection(from) };
+        let rect = if far < CLICK_SLOP { self.screen() } else { self.selection(from) };
         Some(self.take(rect))
     }
 
-    pub fn take_full(&mut self) -> Option<Rect> {
+    /// Снять монитор под курсором.
+    pub fn take_screen(&mut self) -> Option<Rect> {
+        self.take_whole(self.screen())
+    }
+
+    /// Снять все мониторы сразу.
+    pub fn take_all(&mut self) -> Option<Rect> {
+        self.take_whole(self.full())
+    }
+
+    fn take_whole(&mut self, rect: Rect) -> Option<Rect> {
         matches!(self.phase, Phase::Select).then(|| {
             self.drag = None;
-            self.take(self.full())
+            self.take(rect)
         })
+    }
+
+    /// Единственный монитор, который ещё занят анимацией; остальные уже свободны.
+    pub fn only(&self) -> Option<Rect> {
+        match &self.phase {
+            Phase::Taken(t) if self.screens.len() > 1 && self.now - t.at >= CANCEL => Some(t.stage),
+            _ => None,
+        }
     }
 
     /// Esc или правая кнопка: отмена выбора либо пропуск анимации.
@@ -160,17 +179,46 @@ impl Overlay {
     }
 
     fn full(&self) -> Rect {
-        Rect { x: 0, y: 0, w: self.w as u32, h: self.h as u32 }
+        let s = &self.screens;
+        let low = |f: fn(&Rect) -> u32| s.iter().map(f).min().unwrap_or(0);
+        let high = |f: fn(&Rect) -> u32| s.iter().map(f).max().unwrap_or(0);
+        let (x, y) = (low(|r| r.x), low(|r| r.y));
+        Rect { x, y, w: high(|r| r.x + r.w) - x, h: high(|r| r.y + r.h) - y }
+    }
+
+    /// Монитор под курсором, а если курсор мимо всех — ближайший.
+    pub fn screen(&self) -> Rect {
+        let far = |r: &Rect| {
+            let gap = |v: f32, from: u32, len: u32| {
+                (from as f32 - v).max(v - (from + len) as f32 + 1.0).max(0.0)
+            };
+            gap(self.mouse[0], r.x, r.w).hypot(gap(self.mouse[1], r.y, r.h))
+        };
+        *self.screens.iter().min_by(|a, b| far(a).total_cmp(&far(b))).expect("мониторы есть всегда")
+    }
+
+    /// Где показать итог: на соседнем мониторе, чтобы не закрывать снятый, или здесь же.
+    fn stage(&self, rect: Rect) -> Rect {
+        let shared = |r: &Rect| {
+            let len = |a: u32, n: u32, b: u32, m: u32| (a + n).min(b + m).saturating_sub(a.max(b)) as u64;
+            len(r.x, r.w, rect.x, rect.w) * len(r.y, r.h, rect.y, rect.h)
+        };
+        let s = &self.screens;
+        let main = (0..s.len()).rev().max_by_key(|i| shared(&s[*i])).unwrap_or(0);
+        let one = s.iter().filter(|r| shared(r) > 0).count() == 1;
+        s[if self.style.elsewhere && one { (main + 1) % s.len() } else { main }]
     }
 
     fn selection(&self, from: [f32; 2]) -> Rect {
-        let axis = |a: f32, b: f32, max: f32| {
-            let lo = a.min(b).floor().clamp(0.0, max - 1.0);
-            let hi = a.max(b).floor().clamp(0.0, max - 1.0);
+        let axis = |a: f32, b: f32, start: u32, len: u32| {
+            let (min, max) = (start as f32, (start + len) as f32 - 1.0);
+            let lo = a.min(b).floor().clamp(min, max);
+            let hi = a.max(b).floor().clamp(min, max);
             (lo as u32, (hi - lo) as u32 + 1)
         };
-        let (x, w) = axis(from[0], self.mouse[0], self.w);
-        let (y, h) = axis(from[1], self.mouse[1], self.h);
+        let all = self.full();
+        let (x, w) = axis(from[0], self.mouse[0], all.x, all.w);
+        let (y, h) = axis(from[1], self.mouse[1], all.y, all.h);
         Rect { x, y, w, h }
     }
 
@@ -179,49 +227,56 @@ impl Overlay {
             self.phase = Phase::Cancel(self.now);
             return rect;
         }
-        let c = [rect.x as f32 + rect.w as f32 * 0.5, rect.y as f32 + rect.h as f32 * 0.5];
+        let stage = self.stage(rect);
         self.phase = Phase::Taken(Taken {
             at: self.now,
             rect,
-            shards: shatter(c, self.w, self.h, self.style.spokes.round() as usize),
+            stage,
+            shards: shatter(impact(rect, stage), stage.w as f32, stage.h as f32, self.style.spokes.round() as usize),
             status: None,
             skipped: None,
         });
         rect
     }
 
-    /// Рисует кадр. `false` — оверлей пора закрыть.
-    pub fn frame(&mut self, g: &mut Gfx, dt: f32) -> bool {
+    /// Рисует кадр. `area` — место монитора в окне, в пикселях от нижнего левого угла.
+    /// `false` — оверлей пора закрыть.
+    pub fn frame(&mut self, g: &mut Gfx, dt: f32, area: impl Fn(Rect) -> [i32; 4]) -> bool {
         let dt = dt * self.style.speed;
         self.now += dt;
         g.look = self.style.look();
         let target = if self.drag.is_some() { 0.0 } else { 1.0 };
         self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
-        match &self.phase {
-            Phase::Select => {
-                self.draw_select(g, out_cubic(clamp01(self.now / OPEN)), self.hud);
-                g.flush();
-                true
+        let mut alive = true;
+        for m in &self.screens {
+            g.view(area(*m), [m.w as f32, m.h as f32], [m.x as f32, m.y as f32]);
+            match &self.phase {
+                Phase::Select => self.draw_select(g, m, out_cubic(clamp01(self.now / OPEN)), self.hud),
+                Phase::Cancel(at) => {
+                    let k = clamp01((self.now - at) / CANCEL);
+                    self.draw_select(g, m, 1.0 - in_out(k), 0.0);
+                    alive = k < 1.0;
+                }
+                Phase::Taken(t) if t.stage == *m => alive = self.draw_taken(g, t),
+                // Остальные мониторы сразу возвращаются к работе.
+                Phase::Taken(t) => {
+                    self.draw_select(g, m, 1.0 - in_out(clamp01((self.now - t.at) / CANCEL)), 0.0)
+                }
             }
-            Phase::Cancel(at) => {
-                let k = clamp01((self.now - at) / CANCEL);
-                self.draw_select(g, 1.0 - in_out(k), 0.0);
-                g.flush();
-                k < 1.0
-            }
-            Phase::Taken(t) => self.draw_taken(g, t),
+            g.flush();
         }
+        alive
     }
 
-    fn draw_select(&self, g: &mut Gfx, wipe: f32, hud: f32) {
-        let u = self.h / 1080.0;
+    fn draw_select(&self, g: &mut Gfx, m: &Rect, wipe: f32, hud: f32) {
+        let (w, h) = (m.w as f32, m.h as f32);
+        let mouse = [self.mouse[0] - m.x as f32, self.mouse[1] - m.y as f32];
+        let u = h / 1080.0;
         let rect = self.drag.map(|from| self.selection(from));
-        let sel = rect.map_or([0.0; 4], |r| {
-            [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
-        });
+        let sel = rect.map_or([0.0; 4], |r| local(r, *m));
         g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, sel, ripple: [0.0; 3] });
 
-        if let Some(r) = rect {
+        if rect.is_some() {
             let [x0, y0, x1, y1] = sel;
             let b = (2.0 * u).round().max(1.0);
             // Рамка снаружи области, чтобы не закрывать пиксели снимка.
@@ -235,38 +290,45 @@ impl Overlay {
                 g.solid([[x, y], [x + l * sx * 1.5, y], [x + (l * 1.5 - t) * sx, y + t * sy], [x, y + t * sy]], AZURE);
                 g.solid([[x, y], [x + t * sx, y], [x + t * sx, y + (l - t) * sy], [x, y + l * sy]], AZURE);
             }
+        }
+        // Размер — только на том мониторе, где курсор.
+        if let Some(r) = rect.filter(|_| self.screen() == *m) {
+            let [_, y0, x1, y1] = sel;
             let label = format!("{} × {}", r.w, r.h);
             let px = 34.0 * u;
             let (lw, lh) = (g.text_width(Face::Black, px, &label) + 44.0 * u, 46.0 * u);
-            let lx = (x1 - lw).clamp(8.0 * u, self.w - lw - 20.0 * u);
+            let lx = (x1 - lw).clamp(8.0 * u, w - lw - 20.0 * u);
             let mut ly = y1 + 18.0 * u;
-            if ly + lh > self.h - 8.0 * u {
+            if ly + lh > h - 8.0 * u {
                 ly = if y0 - lh - 18.0 * u > 0.0 { y0 - lh - 18.0 * u } else { y1 - lh - 18.0 * u };
             }
+            let ly = ly.clamp(8.0 * u, h - lh - 14.0 * u);
             let id = Xf::new(0.0, 0.0, 0.0, 1.0);
             g.slab(id, lx + 7.0 * u, ly + 7.0 * u, lw, lh, 12.0 * u, INK);
             g.slab(id, lx, ly, lw, lh, 12.0 * u, WHITE);
             g.text(id, lx + 26.0 * u, ly + 35.0 * u, Face::Black, px, &label, NAVY);
-        } else if hud > 0.01 {
+        }
+        if rect.is_none() && hud > 0.01 {
             let k = out_cubic(span(self.now, 0.12, 0.3)) * hud;
-            let [x, y] = [self.mouse[0].floor() + 0.5, self.mouse[1].floor() + 0.5];
-            g.line([0.0, y], [self.w, y], 1.0, fade(CYAN, 0.45 * k));
-            g.line([x, 0.0], [x, self.h], 1.0, fade(CYAN, 0.45 * k));
+            let [x, y] = [mouse[0].floor() + 0.5, mouse[1].floor() + 0.5];
+            g.line([0.0, y], [w, y], 1.0, fade(CYAN, 0.45 * k));
+            g.line([x, 0.0], [x, h], 1.0, fade(CYAN, 0.45 * k));
         }
         if hud > 0.01 {
-            self.draw_hud(g, u, hud);
+            self.draw_hud(g, w, h, hud);
         }
     }
 
-    fn draw_hud(&self, g: &mut Gfx, u: f32, hud: f32) {
+    fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32) {
+        let u = h / 1080.0;
         // Подсказка слева снизу.
         let k = out_back(span(self.now, 0.16, 0.38)) * hud;
         let a = clamp01(k * 1.2);
-        let xf = Xf::new(mix(-900.0, 0.0, k) * u, self.h - 40.0 * u, -7.0, u);
+        let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
         let title = "ВЫДЕЛИ ОБЛАСТЬ";
-        let w = g.text_width(Face::Black, 100.0, title) + 190.0;
-        g.slab(xf, -80.0, -150.0, w + 22.0, 116.0, 34.0, fade(AZURE, a));
-        g.slab(xf, -80.0, -162.0, w, 116.0, 34.0, fade(INK, a));
+        let long = g.text_width(Face::Black, 100.0, title) + 190.0;
+        g.slab(xf, -80.0, -150.0, long + 22.0, 116.0, 34.0, fade(AZURE, a));
+        g.slab(xf, -80.0, -162.0, long, 116.0, 34.0, fade(INK, a));
         g.text(xf, 64.0, -69.0, Face::Black, 100.0, title, fade(WHITE, a));
         let tw = g.text_width(Face::Semi, 27.0, &self.hint);
         g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
@@ -292,7 +354,7 @@ impl Overlay {
             n => format!("ДО ПОЛНОЛУНИЯ: {n}"),
         };
 
-        let xf = Xf::new(self.w + mix(520.0, 0.0, k) * u, 0.0, 0.0, u);
+        let xf = Xf::new(w + mix(520.0, 0.0, k) * u, 0.0, 0.0, u);
         g.slab(xf, -500.0, 0.0, 600.0, 168.0, 70.0, fade(INK, a * 0.94));
         g.slab(xf, -512.0, 0.0, 9.0, 168.0, 70.0, fade(CYAN, a));
         let dw = g.text_width(Face::Black, 132.0, &day);
@@ -305,8 +367,8 @@ impl Overlay {
 
     fn draw_taken(&self, g: &mut Gfx, s: &Taken) -> bool {
         let t = self.now - s.at;
-        let u = self.h / 1080.0;
-        let (w, h) = (self.w, self.h);
+        let (w, h) = (s.stage.w as f32, s.stage.h as f32);
+        let u = h / 1080.0;
 
         // Анимация не уходит, пока файл не записан и плашку не успели прочесть.
         // Время на чтение ошибки и ожидание файла от скорости анимации не зависит.
@@ -320,7 +382,7 @@ impl Overlay {
         let leave = span(t, leave_at, LEAVE);
         let exit = in_out(leave);
 
-        let c = [s.rect.x as f32 + s.rect.w as f32 * 0.5, s.rect.y as f32 + s.rect.h as f32 * 0.5];
+        let c = impact(s.rect, s.stage);
         g.screen_pass(ScreenPass {
             mode: 1,
             time: self.now,
@@ -330,7 +392,7 @@ impl Overlay {
         });
 
         if self.style.band {
-            self.draw_band(g, t, u);
+            draw_band(g, t, w, h);
         }
         for shard in &s.shards {
             draw_shard(g, shard, t, w, h, u);
@@ -345,7 +407,7 @@ impl Overlay {
                 ripple: [0.0; 3],
             });
         }
-        self.draw_card(g, s, t, leave, u);
+        draw_card(g, s, t, leave);
         if let Some((at, status)) = &s.status {
             draw_caption(g, t - at.max(0.62), leave, status, h, u);
         }
@@ -355,86 +417,100 @@ impl Overlay {
         if self.style.flash && flash > 0.0 {
             g.rect(0.0, 0.0, w, h, fade(WHITE, flash));
         }
-        g.flush();
         leave < 1.0
     }
+}
 
-    /// Чёрная диагональная лента с бегущей надписью.
-    fn draw_band(&self, g: &mut Gfx, t: f32, u: f32) {
-        let k = out_expo(span(t, 0.2, 0.5));
-        if k <= 0.0 {
-            return;
-        }
-        let len = self.w / u + 900.0;
-        let xf = Xf::new(self.w * 0.5, self.h * 0.50, -9.0, u);
-        let x0 = -len * 0.5;
-        g.slab(xf, x0, -205.0, len * out_expo(span(t, 0.27, 0.5)), 26.0, 60.0, WHITE);
-        g.slab(xf, x0, -170.0, len * k, 340.0, 90.0, INK);
-        g.slab(xf, x0, 178.0, len * out_expo(span(t, 0.32, 0.5)), 12.0, 60.0, CYAN);
+/// Прямоугольник снимка в координатах монитора: x0 y0 x1 y1.
+fn local(r: Rect, m: Rect) -> [f32; 4] {
+    let (x, y) = (r.x as f32 - m.x as f32, r.y as f32 - m.y as f32);
+    [x, y, x + r.w as f32, y + r.h as f32]
+}
 
-        let word = "СНИМОК   ";
-        let px = 400.0;
-        let ww = g.text_width(Face::Black, px, word);
-        let drift = -(t * 260.0) % ww;
-        let alpha = span(t, 0.3, 0.2);
-        let mut x = x0 + drift;
-        while x < len * 0.5 {
-            g.text(xf, x, 142.0, Face::Black, px, word, fade([0.03, 0.20, 0.78, 1.0], alpha));
-            x += ww;
-        }
+/// Точка удара: середина снятого, а если оно на другом мониторе — ближайший к нему край.
+fn impact(r: Rect, stage: Rect) -> [f32; 2] {
+    let [x0, y0, x1, y1] = local(r, stage);
+    [((x0 + x1) * 0.5).clamp(0.0, stage.w as f32), ((y0 + y1) * 0.5).clamp(0.0, stage.h as f32)]
+}
+
+/// Чёрная диагональная лента с бегущей надписью.
+fn draw_band(g: &mut Gfx, t: f32, w: f32, h: f32) {
+    let u = h / 1080.0;
+    let k = out_expo(span(t, 0.2, 0.5));
+    if k <= 0.0 {
+        return;
     }
+    let len = w / u + 900.0;
+    let xf = Xf::new(w * 0.5, h * 0.50, -9.0, u);
+    let x0 = -len * 0.5;
+    g.slab(xf, x0, -205.0, len * out_expo(span(t, 0.27, 0.5)), 26.0, 60.0, WHITE);
+    g.slab(xf, x0, -170.0, len * k, 340.0, 90.0, INK);
+    g.slab(xf, x0, 178.0, len * out_expo(span(t, 0.32, 0.5)), 12.0, 60.0, CYAN);
 
-    /// Сам снимок: вылетает из экрана, зависает наклонённым и улетает в угол.
-    fn draw_card(&self, g: &mut Gfx, s: &Taken, t: f32, leave: f32, u: f32) {
-        let (rw, rh) = (s.rect.w as f32, s.rect.h as f32);
-        let fit = (self.w * 0.54 / rw).min(self.h * 0.56 / rh).min(3.0 * u.max(1.0));
-        let pop = out_back(span(t, BURST * 0.6, 0.5));
-        let rest = (t - 0.5).max(0.0);
-        let sway = (rest * 1.7).sin();
-        let gone = leave * leave * leave;
+    let word = "СНИМОК   ";
+    let px = 400.0;
+    let ww = g.text_width(Face::Black, px, word);
+    let drift = -(t * 260.0) % ww;
+    let alpha = span(t, 0.3, 0.2);
+    let mut x = x0 + drift;
+    while x < len * 0.5 {
+        g.text(xf, x, 142.0, Face::Black, px, word, fade([0.03, 0.20, 0.78, 1.0], alpha));
+        x += ww;
+    }
+}
 
-        let cx = mix(s.rect.x as f32 + rw * 0.5, self.w * 0.5, pop);
-        let cy = mix(s.rect.y as f32 + rh * 0.5, self.h * 0.46 + sway * 7.0 * u, pop);
-        let cx = mix(cx, self.w * 1.02, gone);
-        let cy = mix(cy, self.h * 1.02, gone);
-        let scale = mix(1.0, fit, pop) * mix(1.0, 0.03, gone);
-        let xf = Xf::new(cx, cy, mix(0.0, -5.0 + sway * 0.5, pop) + gone * 28.0, scale);
+/// Сам снимок: вылетает из экрана, зависает наклонённым и улетает в угол.
+fn draw_card(g: &mut Gfx, s: &Taken, t: f32, leave: f32) {
+    let (w, h) = (s.stage.w as f32, s.stage.h as f32);
+    let u = h / 1080.0;
+    let [left, top, right, bottom] = local(s.rect, s.stage);
+    let (rw, rh) = (s.rect.w as f32, s.rect.h as f32);
+    let fit = (w * 0.54 / rw).min(h * 0.56 / rh).min(3.0 * u.max(1.0));
+    let pop = out_back(span(t, BURST * 0.6, 0.5));
+    let rest = (t - 0.5).max(0.0);
+    let sway = (rest * 1.7).sin();
+    let gone = leave * leave * leave;
 
-        let (x, y) = (rw * 0.5, rh * 0.5);
-        let q = |dx: f32, dy: f32, m: f32| {
-            let (dx, dy, m) = (dx * u / scale, dy * u / scale, m * u / scale);
+    let cx = mix(left + rw * 0.5, w * 0.5, pop);
+    let cy = mix(top + rh * 0.5, h * 0.46 + sway * 7.0 * u, pop);
+    let cx = mix(cx, w * 1.02, gone);
+    let cy = mix(cy, h * 1.02, gone);
+    let scale = mix(1.0, fit, pop) * mix(1.0, 0.03, gone);
+    let xf = Xf::new(cx, cy, mix(0.0, -5.0 + sway * 0.5, pop) + gone * 28.0, scale);
+
+    let (x, y) = (rw * 0.5, rh * 0.5);
+    let q = |dx: f32, dy: f32, m: f32| {
+        let (dx, dy, m) = (dx * u / scale, dy * u / scale, m * u / scale);
+        [
+            xf.at(-x - m + dx, -y - m + dy),
+            xf.at(x + m + dx, -y - m + dy),
+            xf.at(x + m + dx, y + m + dy),
+            xf.at(-x - m + dx, y + m + dy),
+        ]
+    };
+    let lift = pop * (1.0 - gone);
+    g.solid(q(34.0 * lift, 34.0 * lift, 10.0 * lift), fade(INK, 0.55));
+    g.solid(q(-20.0 * lift, 18.0 * lift, 10.0 * lift), AZURE);
+    g.solid(q(0.0, 0.0, 10.0 * lift), WHITE);
+    let ([u0, v0], [u1, v1]) = (g.shot_uv([left, top]), g.shot_uv([right, bottom]));
+    g.quad(q(0.0, 0.0, 0.0), [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], WHITE, Fill::Shot);
+
+    // Блик пробегает по карточке.
+    let gl = span(t, 0.62, 0.55);
+    if gl > 0.0 && gl < 1.0 {
+        let slant = rh * 0.35;
+        let gw = rw * 0.16;
+        let gx = mix(-x - gw - slant, x + slant, in_out(gl));
+        let cut = |v: f32| v.clamp(-x, x);
+        g.solid(
             [
-                xf.at(-x - m + dx, -y - m + dy),
-                xf.at(x + m + dx, -y - m + dy),
-                xf.at(x + m + dx, y + m + dy),
-                xf.at(-x - m + dx, y + m + dy),
-            ]
-        };
-        let lift = pop * (1.0 - gone);
-        g.solid(q(34.0 * lift, 34.0 * lift, 10.0 * lift), fade(INK, 0.55));
-        g.solid(q(-20.0 * lift, 18.0 * lift, 10.0 * lift), AZURE);
-        g.solid(q(0.0, 0.0, 10.0 * lift), WHITE);
-        let (u0, v0) = (s.rect.x as f32 / self.w, s.rect.y as f32 / self.h);
-        let (u1, v1) = (u0 + rw / self.w, v0 + rh / self.h);
-        g.quad(q(0.0, 0.0, 0.0), [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], WHITE, Fill::Shot);
-
-        // Блик пробегает по карточке.
-        let gl = span(t, 0.62, 0.55);
-        if gl > 0.0 && gl < 1.0 {
-            let slant = rh * 0.35;
-            let gw = rw * 0.16;
-            let gx = mix(-x - gw - slant, x + slant, in_out(gl));
-            let cut = |v: f32| v.clamp(-x, x);
-            g.solid(
-                [
-                    xf.at(cut(gx + slant), -y),
-                    xf.at(cut(gx + gw + slant), -y),
-                    xf.at(cut(gx + gw), y),
-                    xf.at(cut(gx), y),
-                ],
-                fade(WHITE, 0.42),
-            );
-        }
+                xf.at(cut(gx + slant), -y),
+                xf.at(cut(gx + gw + slant), -y),
+                xf.at(cut(gx + gw), y),
+                xf.at(cut(gx), y),
+            ],
+            fade(WHITE, 0.42),
+        );
     }
 }
 
@@ -600,7 +676,7 @@ fn draw_shard(g: &mut Gfx, s: &Shard, t: f32, w: f32, h: f32, u: f32) {
     for i in 1..pts.len() - 1 {
         for j in [0, i, i + 1] {
             let p = s.pts[j];
-            g.vertex(pts[j], [p[0] / w, p[1] / h], tint, Fill::Shard);
+            g.vertex(pts[j], g.shot_uv(p), tint, Fill::Shard);
         }
     }
     let crack = span(t, s.delay - BURST, 0.06);
@@ -646,7 +722,66 @@ mod tests {
     use super::*;
 
     fn overlay() -> Overlay {
-        Overlay::new(1920, 1080, [0.0, 0.0], String::new(), Style::default())
+        Overlay::new(vec![ONE], [0.0, 0.0], String::new(), Style::default())
+    }
+
+    const ONE: Rect = Rect { x: 0, y: 0, w: 1920, h: 1080 };
+    const TWO: Rect = Rect { x: 1920, y: 100, w: 1280, h: 1024 };
+    fn pair() -> Overlay {
+        Overlay::new(vec![ONE, TWO], [0.0, 0.0], String::new(), Style::default())
+    }
+    fn drag(o: &mut Overlay, a: [f32; 2], b: [f32; 2]) -> Rect {
+        o.mouse = a;
+        o.press();
+        o.mouse = b;
+        o.release().unwrap()
+    }
+    fn stage(o: &Overlay) -> Rect {
+        let Phase::Taken(t) = &o.phase else { panic!("снимка нет") };
+        t.stage
+    }
+
+    #[test]
+    fn selection_crosses_monitors() {
+        let mut o = pair();
+        let got = drag(&mut o, [1800.0, 200.0], [2099.0, 399.0]);
+        assert_eq!(got, Rect { x: 1800, y: 200, w: 300, h: 200 });
+        assert_eq!(stage(&o), TWO, "область на двух мониторах — итог там, где её больше");
+        let got = drag(&mut pair(), [1000.0, 1000.0], [9000.0, 9000.0]);
+        assert_eq!(got, Rect { x: 1000, y: 1000, w: 2200, h: 124 });
+    }
+
+    #[test]
+    fn click_takes_one_monitor_and_space_takes_all() {
+        let mut o = pair();
+        o.mouse = [2000.0, 500.0];
+        o.press();
+        assert_eq!(o.release(), Some(TWO));
+        let mut o = pair();
+        o.mouse = [2000.0, 20.0]; // пустой угол: до второго монитора 80 пикселей, до первого 81
+        assert_eq!(o.screen(), TWO);
+        assert_eq!(o.take_all(), Some(Rect { x: 0, y: 0, w: 3200, h: 1124 }));
+        assert_eq!(o.take_all(), None);
+    }
+
+    #[test]
+    fn result_is_shown_on_the_other_monitor() {
+        for (at, here, other) in [([50.0, 50.0], ONE, TWO), ([2500.0, 500.0], TWO, ONE)] {
+            for elsewhere in [true, false] {
+                let mut o = pair();
+                o.style.elsewhere = elsewhere;
+                o.mouse = at;
+                assert_eq!(o.take_screen(), Some(here));
+                assert_eq!(stage(&o), if elsewhere { other } else { here });
+                assert_eq!(o.only(), None, "соседний монитор ещё закрывается");
+                o.now += CANCEL;
+                assert_eq!(o.only(), Some(stage(&o)));
+            }
+        }
+        let mut o = overlay();
+        o.take_screen();
+        o.now += CANCEL;
+        assert_eq!((stage(&o), o.only()), (ONE, None));
     }
 
     #[test]
@@ -678,14 +813,14 @@ mod tests {
         assert_eq!(o.release(), Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
         o.press();
         assert_eq!(o.release(), None);
-        assert_eq!(o.take_full(), None);
+        assert_eq!(o.take_screen(), None);
     }
 
     #[test]
     fn without_animation_the_shot_is_still_taken() {
         let mut o = overlay();
         o.style.animation = false;
-        assert_eq!(o.take_full(), Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+        assert_eq!(o.take_screen(), Some(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
         assert!(matches!(o.phase, Phase::Cancel(_)));
         let status = Status { ok: false, title: String::new(), detail: String::new() };
         assert!(!o.set_status(status), "ошибку должен показать кто-то другой");

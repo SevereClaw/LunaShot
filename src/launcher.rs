@@ -1,6 +1,7 @@
 //! Окно лаунчера: графика с живым показом, клавиша снимка, обновления.
 //! Координаты условные (`SIZE`); окно растягивает их под свой размер.
 use crate::{
+    capture::Rect,
     gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
     preview::Demo,
     scene::{clamp01, AZURE, CYAN, INK, NAVY, WHITE},
@@ -25,6 +26,7 @@ enum Item {
     Flash,
     Band,
     Bubbles,
+    Elsewhere,
     Reset,
     Hotkey,
     AutoUpdate,
@@ -33,9 +35,9 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 14] = [
-    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Reset, Hotkey,
-    AutoUpdate, Update, Shoot,
+const ITEMS: [Item; 15] = [
+    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Elsewhere, Reset,
+    Hotkey, AutoUpdate, Update, Shoot,
 ];
 
 /// Что должна сделать программа в ответ на действие в окне.
@@ -58,7 +60,8 @@ struct Capture {
 
 pub struct Launcher {
     demo: Demo,
-    shot: (u32, u32),
+    /// Какая часть снимка показана: монитор целиком.
+    shot: Rect,
     now: f32,
     mouse: [f32; 2],
     focus: Item,
@@ -71,7 +74,7 @@ pub struct Launcher {
 
 impl Item {
     fn area(self) -> [f32; 4] {
-        let row = |n: f32| [40.0, 136.0 + n * 46.0, 480.0, 40.0];
+        let row = |n: f32| [40.0, 130.0 + n * 43.0, 480.0, 38.0];
         match self {
             Hue => row(0.0),
             Saturation => row(1.0),
@@ -82,7 +85,8 @@ impl Item {
             Flash => row(6.0),
             Band => row(7.0),
             Bubbles => row(8.0),
-            Reset => row(9.0),
+            Elsewhere => row(9.0),
+            Reset => row(10.0),
             Hotkey => [592.0, 366.0, 488.0, 56.0],
             AutoUpdate => [592.0, 440.0, 488.0, 40.0],
             Update => [872.0, 488.0, 208.0, 40.0],
@@ -107,6 +111,7 @@ impl Item {
             Flash => &mut s.style.flash,
             Band => &mut s.style.band,
             Bubbles => &mut s.style.bubbles,
+            Elsewhere => &mut s.style.elsewhere,
             AutoUpdate => &mut s.auto_update,
             _ => return None,
         })
@@ -123,6 +128,7 @@ impl Item {
             Flash => "ВСПЫШКА",
             Band => "ЛЕНТА «СНИМОК»",
             Bubbles => "ПУЗЫРЬКИ",
+            Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
             Hotkey => "КЛАВИША СНИМКА",
             AutoUpdate => "АВТООБНОВЛЕНИЕ",
@@ -139,9 +145,9 @@ fn snap(item: Item, v: f32, (lo, hi): (f32, f32)) -> f32 {
 }
 
 impl Launcher {
-    pub fn new(shot: (u32, u32), style: Style) -> Self {
+    pub fn new(shot: Rect, style: Style) -> Self {
         Launcher {
-            demo: Demo::new(shot.0, shot.1, style),
+            demo: Demo::new(shot, style),
             shot,
             now: 0.0,
             mouse: [-1.0; 2],
@@ -154,9 +160,9 @@ impl Launcher {
     }
 
     /// Показ начинается заново на другом снимке экрана.
-    pub fn set_shot(&mut self, shot: (u32, u32), style: Style) {
+    pub fn set_shot(&mut self, shot: Rect, style: Style) {
         self.shot = shot;
-        self.demo = Demo::new(shot.0, shot.1, style);
+        self.demo = Demo::new(shot, style);
     }
 
     fn under_mouse(&self) -> Option<Item> {
@@ -305,7 +311,7 @@ impl Launcher {
     ) {
         self.now += dt;
         g.begin();
-        g.view([0, 0, window[0], window[1]], SIZE);
+        g.view([0, 0, window[0], window[1]], SIZE, [0.0; 2]);
         g.look = s.style.look();
         g.screen_pass(ScreenPass { mode: 1, time: self.now, wipe: 0.0, sel: [0.0; 4], ripple: [0.0, 0.0, 100.0] });
 
@@ -333,7 +339,7 @@ impl Launcher {
         g.text(id, x, y, Face::Semi, 24.0, hint, WHITE);
 
         // Живой показ: вписан в отведённое место с пропорциями монитора.
-        let (sw, sh) = (self.shot.0 as f32, self.shot.1 as f32);
+        let (sw, sh) = (self.shot.w as f32, self.shot.h as f32);
         let k = (STAGE[2] / sw).min(STAGE[3] / sh);
         let (w, h) = (sw * k, sh * k);
         let (x, y) = (STAGE[0] + (STAGE[2] - w) * 0.5, STAGE[1] + (STAGE[3] - h) * 0.5);
@@ -341,10 +347,10 @@ impl Launcher {
         g.rect(x - 4.0, y - 4.0, x + w + 4.0, y + h + 4.0, WHITE);
         let px = window[1] as f32 / SIZE[1];
         let snap = |v: f32| (v * px).round() as i32;
-        g.view([snap(x), window[1] - snap(y + h), snap(w), snap(h)], [sw, sh]);
+        let area = [snap(x), window[1] - snap(y + h), snap(w), snap(h)];
         self.demo.overlay.style = s.style;
-        if !self.demo.frame(g, dt) {
-            self.demo = Demo::new(self.shot.0, self.shot.1, s.style);
+        if !self.demo.frame(g, dt, area) {
+            self.demo = Demo::new(self.shot, s.style);
         }
     }
 
@@ -462,7 +468,7 @@ mod tests {
     use global_hotkey::hotkey::Code;
 
     fn launcher() -> (Launcher, Settings) {
-        (Launcher::new((1920, 1080), Style::default()), Settings::default())
+        (Launcher::new(Rect { x: 0, y: 0, w: 1920, h: 1080 }, Style::default()), Settings::default())
     }
     fn click(l: &mut Launcher, s: &mut Settings, item: Item) -> Option<Action> {
         let [x, y, w, h] = item.area();

@@ -42,6 +42,7 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0},
+    Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
     Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
     UI::WindowsAndMessaging::{
@@ -102,6 +103,8 @@ struct Session {
     shot: Shot,
     overlay: Overlay,
     last: Option<Instant>,
+    /// Окно уже обрезано до одного монитора.
+    clipped: bool,
 }
 
 struct App {
@@ -223,7 +226,7 @@ impl Gl {
             .map_err(|e| e.to_string())?;
         self.context.make_current(&surface).map_err(|e| e.to_string())?;
         let _ = surface.set_swap_interval(&self.context, SwapInterval::Wait(NonZeroU32::MIN));
-        let ui = Launcher::new((shot.w, shot.h), settings.style);
+        let ui = Launcher::new(shot.screens[0], settings.style);
         Ok(Panel { surface, window, ui, last: None, focused: true })
     }
 }
@@ -527,14 +530,16 @@ impl App {
         if self.session.is_some() {
             return Ok(());
         }
-        let shot = capture::grab_monitor_under_cursor()?;
-        let hint = match self.active {
-            Some(k) => {
-                let k = hotkey_name(&k).to_uppercase();
-                format!("КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА   /   {k} — СНОВА")
-            }
-            None => "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into(),
+        let Some(gl) = &self.gl else { return Ok(()) };
+        let shot = capture::grab_desktop(gl.gfx.max_shot())?;
+        let mut hint: String = if shot.screens.len() > 1 {
+            "КЛИК — МОНИТОР   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ   /   ESC — ОТМЕНА".into()
+        } else {
+            "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into()
         };
+        if let Some(k) = self.active {
+            hint += &format!("   /   {} — СНОВА", hotkey_name(&k).to_uppercase());
+        }
         self.open(shot, hint);
         Ok(())
     }
@@ -543,15 +548,16 @@ impl App {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
-        let overlay = Overlay::new(shot.w, shot.h, mouse, hint, self.settings.style);
+        let overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
         cloak(&gl.window, true);
+        unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
         // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        self.session = Some(Session { shot, overlay, last: None });
+        self.session = Some(Session { shot, overlay, last: None, clipped: false });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -568,18 +574,28 @@ impl App {
         s.last = Some(now);
         Gl::target(&gl.context, &gl.surface);
         gl.gfx.begin();
-        let (w, h) = (s.shot.w, s.shot.h);
-        gl.gfx.view([0, EXTRA_ROWS, w as i32, h as i32], [w as f32, h as f32]);
-        let alive = s.overlay.frame(&mut gl.gfx, dt);
+        let bottom = EXTRA_ROWS + s.shot.h as i32;
+        let area = |m: capture::Rect| [m.x as i32, bottom - (m.y + m.h) as i32, m.w as i32, m.h as i32];
+        let alive = s.overlay.frame(&mut gl.gfx, dt, area);
         let _ = gl.surface.swap_buffers(&gl.context);
+        if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
+            // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
+            s.clipped = true;
+            let (x, y) = (m.x as i32, m.y as i32);
+            unsafe {
+                let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
+                SetWindowRgn(hwnd(&gl.window), region, 1);
+            }
+        }
         if alive {
             gl.window.request_redraw();
         } else {
             gl.window.set_visible(false);
+            let screen = s.overlay.screen();
             self.session = None;
             if let Some(panel) = &mut self.panel {
                 // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
-                panel.ui.set_shot((w, h), self.settings.style);
+                panel.ui.set_shot(screen, self.settings.style);
                 panel.last = None;
                 panel.window.request_redraw();
             } else {
@@ -748,7 +764,8 @@ impl ApplicationHandler<Event> for App {
             {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => s.overlay.dismiss(),
-                    Key::Named(NamedKey::Enter) => taken = s.overlay.take_full(),
+                    Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
+                    Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     _ => {}
                 }
             }
