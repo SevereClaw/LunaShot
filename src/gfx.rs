@@ -83,6 +83,7 @@ pub enum Fill {
     Glyph = 1,
     Shot = 2,
     Shard = 3,
+    Thumb = 4,
 }
 
 pub struct ScreenPass {
@@ -95,6 +96,9 @@ pub struct ScreenPass {
 
 const ATLAS: (u32, u32) = (4096, 2048);
 const MAX_GLYPH_PX: f32 = 420.0;
+/// Миниатюры лежат сеткой: ячеек по ширине и высоте, размер ячейки.
+const GRID: (usize, usize) = (5, 5);
+const CELL: (u32, u32) = (480, 270);
 const FLOATS: usize = 10;
 
 pub struct Gfx {
@@ -106,6 +110,8 @@ pub struct Gfx {
     vbo: glow::Buffer,
     shot: glow::Texture,
     atlas: glow::Texture,
+    thumbs: glow::Texture, // миниатюры снимков, пусто вне галереи
+    has_thumbs: bool,
     pen: (u32, u32, u32), // x, y, высота строки
     glyphs: HashMap<(Face, char, u32), Glyph>,
     fonts: [fontdue::Font; 2],
@@ -115,6 +121,8 @@ pub struct Gfx {
     density: f32, // пикселей окна на единицу координат
     tex: [f32; 2], // размер снимка
     from: [f32; 2], // какая точка снимка лежит в начале координат
+    /// Сдвиг следующих фигур; `view` его сбрасывает.
+    pub shift: [f32; 2],
     w: f32,
     h: f32,
 }
@@ -186,6 +194,7 @@ impl Gfx {
                 Ok(t)
             };
             let shot = tex(glow::LINEAR_MIPMAP_LINEAR)?;
+            let thumbs = tex(glow::LINEAR)?;
             let atlas = tex(glow::LINEAR)?;
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_image_2d(
@@ -198,7 +207,8 @@ impl Gfx {
             gl.enable(glow::MULTISAMPLE);
 
             Ok(Gfx {
-                gl, screen, shape, empty_vao, vao, vbo, shot, atlas,
+                gl, screen, shape, empty_vao, vao, vbo, shot, atlas, thumbs,
+                has_thumbs: false,
                 pen: (1, 1, 0),
                 glyphs: HashMap::new(),
                 fonts,
@@ -207,6 +217,7 @@ impl Gfx {
                 density: 1.0,
                 tex: [1.0; 2],
                 from: [0.0; 2],
+                shift: [0.0; 2],
                 w: 1.0,
                 h: 1.0,
             })
@@ -231,11 +242,60 @@ impl Gfx {
         self.verts = Vec::new();
     }
 
+    pub const THUMBS: usize = GRID.0 * GRID.1;
+    pub const THUMB: (u32, u32) = CELL;
+
+    fn cell_at(cell: usize) -> (u32, u32) {
+        ((cell % GRID.0) as u32 * CELL.0, (cell / GRID.0) as u32 * CELL.1)
+    }
+
+    /// Углы миниатюры в текстуре. Полпикселя внутрь, чтобы не просвечивали соседи.
+    pub fn thumb_uv(cell: usize, [w, h]: [u32; 2]) -> [[f32; 2]; 4] {
+        let (x, y) = Self::cell_at(cell);
+        let (tw, th) = ((GRID.0 as u32 * CELL.0) as f32, (GRID.1 as u32 * CELL.1) as f32);
+        let (u0, v0) = ((x as f32 + 0.5) / tw, (y as f32 + 0.5) / th);
+        let (u1, v1) = (((x + w) as f32 - 0.5) / tw, ((y + h) as f32 - 0.5) / th);
+        [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+    }
+
+    /// Кладёт картинку не больше `THUMB` в ячейку.
+    pub fn set_thumb(&mut self, cell: usize, rgba: &[u8], w: u32, h: u32) {
+        assert!(cell < Self::THUMBS && w <= CELL.0 && h <= CELL.1 && rgba.len() == (w * h * 4) as usize);
+        if !self.has_thumbs {
+            self.size_thumbs(GRID.0 as u32 * CELL.0, GRID.1 as u32 * CELL.1);
+            self.has_thumbs = true;
+        }
+        let (x, y) = Self::cell_at(cell);
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.thumbs));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::RGBA,
+                glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+        }
+    }
+
+    pub fn drop_thumbs(&mut self) {
+        self.size_thumbs(1, 1);
+        self.has_thumbs = false;
+    }
+
+    fn size_thumbs(&mut self, w: u32, h: u32) {
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.thumbs));
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D, 0, glow::RGB8 as i32, w as i32, h as i32, 0, glow::RGBA,
+                glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None),
+            );
+        }
+    }
+
     /// Область окна `[x, y от нижнего края, w, h]` в пикселях, где рисуется сцена размером `size`.
     /// `from` — точка снимка, с которой сцена начинается.
     pub fn view(&mut self, area: [i32; 4], size: [f32; 2], from: [f32; 2]) {
         self.flush();
         self.from = from;
+        self.shift = [0.0; 2];
         [self.w, self.h] = size;
         self.density = area[3] as f32 / size[1];
         unsafe { self.gl.viewport(area[0], area[1], area[2], area[3]) }
@@ -302,6 +362,9 @@ impl Gfx {
             self.set_look(self.shape);
             gl.uniform_1_i32(u("u_shot").as_ref(), 0);
             gl.uniform_1_i32(u("u_glyphs").as_ref(), 1);
+            gl.uniform_1_i32(u("u_thumbs").as_ref(), 2);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.thumbs));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas));
             gl.active_texture(glow::TEXTURE0);
@@ -319,7 +382,7 @@ impl Gfx {
     pub fn vertex(&mut self, p: [f32; 3], uv: [f32; 2], c: Color, fill: Fill) {
         let c = if matches!(fill, Fill::Solid | Fill::Glyph) { self.look.apply(c) } else { c };
         self.verts.extend_from_slice(&[
-            p[0], p[1], p[2], uv[0], uv[1], c[0], c[1], c[2], c[3], fill as i32 as f32,
+            p[0] + self.shift[0], p[1] + self.shift[1], p[2], uv[0], uv[1], c[0], c[1], c[2], c[3], fill as i32 as f32,
         ]);
     }
 

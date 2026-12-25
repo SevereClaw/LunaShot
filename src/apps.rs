@@ -33,6 +33,21 @@ impl Windows {
         }
     }
 
+    /// Возвращает человека туда, где он был до снимка. Вызывать, пока оверлей ещё активен:
+    /// потом Windows не разрешит, а сама выберет случайное соседнее окно.
+    pub fn give_back(&self) {
+        if !self.list.iter().any(|(w, _)| *w == self.front) || is_desktop(self.front) {
+            return;
+        }
+        unsafe {
+            // Полноэкранные игры сворачиваются, когда их накрывает другое окно.
+            if IsIconic(self.front) != 0 {
+                ShowWindowAsync(self.front, SW_RESTORE);
+            }
+            SetForegroundWindow(self.front);
+        }
+    }
+
     /// Программа, чьё окно лежит сверху в этой точке рабочего стола.
     pub fn name_at(&self, x: i32, y: i32) -> String {
         let hit = self.list.iter().find(|(_, r)| unsafe { PtInRect(r, POINT { x, y }) } != 0);
