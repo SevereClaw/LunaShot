@@ -27,6 +27,10 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn has(&self, [x, y]: [f32; 2]) -> bool {
+        let (left, top) = (self.x as f32, self.y as f32);
+        x >= left && y >= top && x < left + self.w as f32 && y < top + self.h as f32
+    }
     pub fn center(&self) -> [f32; 2] {
         [self.x as f32 + self.w as f32 * 0.5, self.y as f32 + self.h as f32 * 0.5]
     }
