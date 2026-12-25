@@ -1,9 +1,10 @@
 //! Какая программа видна в снятом месте: по ней называется папка со снимками.
+use crate::{capture::Rect, scene::Pane};
 use std::{mem, path::Path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
     Graphics::{
-        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS},
         Gdi::PtInRect,
     },
     System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
@@ -48,6 +49,17 @@ impl Windows {
         }
     }
 
+    /// Окна, которые можно обвести рамкой: видны хотя бы частью. Координаты — снимка
+    /// с началом в `(x, y)` и размером `w × h`.
+    pub fn panes(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<Pane> {
+        let all: Vec<Option<Rect>> = self.list.iter().map(|(_, r)| cut(r, x, y, w, h)).collect();
+        (0..all.len())
+            .filter(|i| !is_desktop(self.list[*i].0))
+            .filter_map(|i| all[i].filter(|r| in_sight(*r, &all[..i])).map(|r| (i, r)))
+            .map(|(i, rect)| Pane { rect, name: name(self.list[i].0) })
+            .collect()
+    }
+
     /// Программа, чьё окно лежит сверху в этой точке рабочего стола.
     pub fn name_at(&self, x: i32, y: i32) -> String {
         let hit = self.list.iter().find(|(_, r)| unsafe { PtInRect(r, POINT { x, y }) } != 0);
@@ -67,7 +79,37 @@ unsafe fn visible(w: HWND) -> Option<RECT> {
         && cloaked == 0
         && (GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & skip == 0 || is_desktop(w))
         && GetWindowRect(w, &mut r) != 0;
+    // Настоящий край окна: без невидимых полей, за которые его тянут мышью.
+    let mut edge: RECT = mem::zeroed();
+    let size = mem::size_of::<RECT>() as u32;
+    let known = DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut edge as *mut RECT as _, size) == 0;
+    if known && edge.right > edge.left && edge.bottom > edge.top {
+        r = edge;
+    }
     (shown && r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// Часть окна внутри снимка. Совсем мелкие окна рамке не нужны.
+fn cut(r: &RECT, x: i32, y: i32, w: u32, h: u32) -> Option<Rect> {
+    let (x0, y0) = ((r.left - x).max(0), (r.top - y).max(0));
+    let (x1, y1) = ((r.right - x).min(w as i32), (r.bottom - y).min(h as i32));
+    const LEAST: i32 = 40;
+    (x1 - x0 >= LEAST && y1 - y0 >= LEAST).then(|| Rect {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
+}
+
+/// Видно ли окно из-под тех, что лежат выше. Проверяется по сетке точек.
+fn in_sight(r: Rect, above: &[Option<Rect>]) -> bool {
+    const N: u32 = 12;
+    (0..N * N).any(|i| {
+        let at = |from: u32, len: u32, k: u32| from as f32 + len as f32 * (k as f32 + 0.5) / N as f32;
+        let p = [at(r.x, r.w, i % N), at(r.y, r.h, i / N)];
+        !above.iter().flatten().any(|a| a.has(p))
+    })
 }
 
 fn is_desktop(w: HWND) -> bool {
@@ -156,6 +198,26 @@ mod tests {
         assert_eq!(folder_name("ApplicationFrameHost", title), "Блокнот");
         assert_eq!(folder_name("", || "Калькулятор".into()), "Калькулятор");
         assert_eq!(folder_name("", String::new), UNKNOWN);
+    }
+
+    #[test]
+    fn covered_windows_are_skipped() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let below = r(100, 100, 400, 300);
+        assert!(in_sight(below, &[]));
+        assert!(in_sight(below, &[Some(r(0, 0, 300, 1000)), None]));
+        assert!(!in_sight(below, &[Some(r(0, 0, 300, 1000)), Some(r(300, 0, 300, 1000))]));
+        assert!(!in_sight(below, &[Some(below)]));
+    }
+
+    #[test]
+    fn windows_are_cut_by_the_screen() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        // Снимок начинается левее нуля: второй монитор стоит слева.
+        let got = cut(&r(-2000, 50, -1000, 5000), -1920, 0, 3840, 1080);
+        assert_eq!(got, Some(Rect { x: 0, y: 50, w: 920, h: 1030 }));
+        assert_eq!(cut(&r(0, 0, 30, 500), 0, 0, 1920, 1080), None);
+        assert_eq!(cut(&r(5000, 0, 6000, 500), 0, 0, 1920, 1080), None);
     }
 
     #[test]

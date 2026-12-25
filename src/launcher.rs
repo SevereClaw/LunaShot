@@ -5,7 +5,7 @@ use crate::{
     gallery::{Choice, Gallery},
     gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
     preview::Demo,
-    scene::{clamp01, AZURE, CYAN, INK, NAVY, WHITE},
+    scene::{clamp01, AZURE, CYAN, INK, NAVY, RED, WHITE},
     settings::{hotkey_name, modifiers_name, Settings, Style},
     update,
 };
@@ -49,6 +49,7 @@ enum Item {
     Flash,
     Band,
     Bubbles,
+    Hint,
     Elsewhere,
     Reset,
     Hotkey,
@@ -59,8 +60,9 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 16] = [
-    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Elsewhere, Reset,
+const ITEMS: [Item; 17] = [
+    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
+    Reset,
     Hotkey, AutoUpdate, Update, Shoot, Shots,
 ];
 
@@ -76,8 +78,22 @@ pub enum Action {
     Shoot,
     OpenGallery,
     Gallery(Choice),
+    Minimize,
+    Maximize,
+    /// Тащить окно за верхнюю часть.
+    Drag,
     Close,
 }
+
+/// Кнопки окна в правом верхнем углу.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
+const CAPTIONS: [Caption; 3] = [Caption::Minimize, Caption::Maximize, Caption::Close];
+const CAPTION: [f32; 2] = [46.0, 30.0];
 
 struct Capture {
     /// Нажатое, но ещё не отпущенное сочетание.
@@ -94,6 +110,11 @@ pub struct Launcher {
     dragging: bool,
     /// Кнопка мыши нажата на этой строке и ещё не отпущена.
     pressed: Option<Item>,
+    pressed_caption: Option<Caption>,
+    /// Когда последний раз нажали на верх окна: два раза подряд — развернуть.
+    bar_click: f32,
+    margin: [f32; 2],
+    pub maximized: bool,
     mods: Modifiers,
     capture: Option<Capture>,
     /// Открыта страница снимков.
@@ -104,7 +125,7 @@ pub struct Launcher {
 
 impl Item {
     fn area(self) -> [f32; 4] {
-        let row = |n: f32| [40.0, 130.0 + n * 43.0, 480.0, 38.0];
+        let row = |n: f32| [40.0, 126.0 + n * 40.0, 480.0, 36.0];
         match self {
             Hue => row(0.0),
             Saturation => row(1.0),
@@ -115,8 +136,9 @@ impl Item {
             Flash => row(6.0),
             Band => row(7.0),
             Bubbles => row(8.0),
-            Elsewhere => row(9.0),
-            Reset => row(10.0),
+            Hint => row(9.0),
+            Elsewhere => row(10.0),
+            Reset => row(11.0),
             Hotkey => [592.0, 366.0, 488.0, 56.0],
             AutoUpdate => [592.0, 440.0, 488.0, 40.0],
             Update => [872.0, 488.0, 208.0, 40.0],
@@ -142,6 +164,7 @@ impl Item {
             Flash => &mut s.style.flash,
             Band => &mut s.style.band,
             Bubbles => &mut s.style.bubbles,
+            Hint => &mut s.style.hint,
             Elsewhere => &mut s.style.elsewhere,
             AutoUpdate => &mut s.auto_update,
             _ => return None,
@@ -159,6 +182,7 @@ impl Item {
             Flash => "ВСПЫШКА",
             Band => "ЛЕНТА «СНИМОК»",
             Bubbles => "ПУЗЫРЬКИ",
+            Hint => "ПОДСКАЗКА СЛЕВА СНИЗУ",
             Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
             Hotkey => "КЛАВИША СНИМКА",
@@ -186,6 +210,10 @@ impl Launcher {
             focus: Shoot,
             dragging: false,
             pressed: None,
+            pressed_caption: None,
+            bar_click: -1.0,
+            margin: [0.0; 2],
+            maximized: false,
             mods: Modifiers::empty(),
             capture: None,
             gallery: None,
@@ -205,6 +233,26 @@ impl Launcher {
             let [x, y, w, h] = i.area();
             mx >= x && mx < x + w && my >= y && my < y + h
         })
+    }
+
+    fn caption_area(&self, c: Caption) -> [f32; 4] {
+        let i = CAPTIONS.len() - CAPTIONS.iter().position(|k| *k == c).unwrap_or(0);
+        let [mx, my] = self.margin;
+        [SIZE[0] + mx - i as f32 * CAPTION[0], -my, CAPTION[0], CAPTION[1]]
+    }
+
+    fn caption_under_mouse(&self) -> Option<Caption> {
+        let [x, y] = self.mouse;
+        CAPTIONS.into_iter().find(|c| {
+            let [cx, cy, w, h] = self.caption_area(*c);
+            x >= cx && x < cx + w && y >= cy && y < cy + h
+        })
+    }
+
+    /// Верх окна, за который его таскают: полоса у края и место вокруг заголовка.
+    fn on_bar(&self) -> bool {
+        let [x, y] = self.mouse;
+        y < CAPTION[1] - self.margin[1] || (y < 104.0 && (x < 560.0 || self.gallery.is_some()))
     }
 
     pub fn move_mouse(&mut self, to: [f32; 2], s: &mut Settings) {
@@ -246,6 +294,18 @@ impl Launcher {
 
     pub fn press(&mut self, s: &mut Settings) -> Option<Action> {
         self.note = None;
+        let waiting = self.capture.is_some();
+        if !waiting {
+            self.pressed_caption = self.caption_under_mouse();
+            if self.pressed_caption.is_some() {
+                return None;
+            }
+            if self.on_bar() {
+                let twice = self.now - self.bar_click < 0.4;
+                self.bar_click = if twice { -1.0 } else { self.now };
+                return Some(if twice { Action::Maximize } else { Action::Drag });
+            }
+        }
         if let Some(gallery) = &mut self.gallery {
             gallery.press();
             return None;
@@ -266,6 +326,13 @@ impl Launcher {
     /// Кнопки срабатывают на отпускании: спрятанное с зажатой кнопкой окно
     /// не отдало бы мышь оверлею.
     pub fn release(&mut self, s: &mut Settings) -> Option<Action> {
+        if let Some(c) = self.pressed_caption.take() {
+            return (self.caption_under_mouse() == Some(c)).then_some(match c {
+                Caption::Minimize => Action::Minimize,
+                Caption::Maximize => Action::Maximize,
+                Caption::Close => Action::Close,
+            });
+        }
         if let Some(gallery) = &mut self.gallery {
             let choice = gallery.release();
             return self.choose(choice);
@@ -289,6 +356,7 @@ impl Launcher {
             return Some(Action::StopCapture);
         }
         self.pressed = None;
+        self.pressed_caption = None;
         std::mem::take(&mut self.dragging).then_some(Action::Save)
     }
 
@@ -395,6 +463,7 @@ impl Launcher {
         g.begin();
         let f = Frame::new(window);
         let [mx, my] = f.margin;
+        self.margin = f.margin;
         g.view([0, 0, window[0], window[1]], [SIZE[0] + mx * 2.0, SIZE[1] + my * 2.0], [0.0; 2]);
         g.shift = f.margin;
         g.look = s.style.look();
@@ -402,6 +471,7 @@ impl Launcher {
 
         if let Some(gallery) = &mut self.gallery {
             gallery.draw(g, dt, SIZE, f.margin, self.note.as_deref());
+            self.draw_chrome(g);
             return g.flush();
         }
 
@@ -433,6 +503,8 @@ impl Launcher {
         }
         g.text(id, x, y, Face::Semi, 24.0, hint, WHITE);
 
+        self.draw_chrome(g);
+
         // Живой показ: вписан в отведённое место с пропорциями монитора.
         let (sw, sh) = (self.shot.w as f32, self.shot.h as f32);
         let k = (STAGE[2] / sw).min(STAGE[3] / sh);
@@ -445,6 +517,59 @@ impl Launcher {
         self.demo.overlay.style = s.style;
         if !self.demo.frame(g, dt, area) {
             self.demo = Demo::new(self.shot, s.style);
+        }
+    }
+
+    /// Своя рамка окна вместо системной: кромка и три кнопки.
+    fn draw_chrome(&self, g: &mut Gfx) {
+        let [mx, my] = self.margin;
+        let (x0, y0, x1, y1) = (-mx, -my, SIZE[0] + mx, SIZE[1] + my);
+        if !self.maximized {
+            let b = 2.0;
+            g.rect(x0, y0, x1, y0 + b, AZURE);
+            g.rect(x0, y1 - b, x1, y1, AZURE);
+            g.rect(x0, y0, x0 + b, y1, AZURE);
+            g.rect(x1 - b, y0, x1, y1, AZURE);
+        }
+        let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+        let hover = self.caption_under_mouse();
+        // Подложка со скосом слева, справа уходит за край окна.
+        let left = self.caption_area(Caption::Minimize)[0];
+        g.slab(id, left - 16.0, y0, x1 - left + 30.0, CAPTION[1], 9.0, fade(INK, 0.93));
+        for c in CAPTIONS {
+            let [x, y, w, h] = self.caption_area(c);
+            let lit = hover == Some(c);
+            let look = g.look;
+            if lit {
+                if c == Caption::Close {
+                    g.look = Look::PLAIN; // закрытие красное при любом оттенке
+                }
+                let back = if c == Caption::Close { RED } else { WHITE };
+                g.slab(id, x - 7.0, y, w, h, 9.0, back);
+                g.look = look;
+            }
+            let ink = if lit && c != Caption::Close { NAVY } else { WHITE };
+            let (cx, cy, r) = (x + w * 0.5 - 2.0, y + h * 0.5, 5.5);
+            let t = 2.2;
+            let frame = |g: &mut Gfx, x: f32, y: f32, r: f32| {
+                let p = [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]];
+                for i in 0..4 {
+                    g.line(p[i], p[(i + 1) % 4], t, ink);
+                }
+            };
+            match c {
+                Caption::Minimize => g.line([cx - r, cy + r - 1.0], [cx + r, cy + r - 1.0], t, ink),
+                Caption::Maximize if self.maximized => {
+                    frame(g, cx - 1.5, cy + 1.5, r - 1.5);
+                    g.line([cx - 2.0, cy - r], [cx + r, cy - r], t, ink);
+                    g.line([cx + r, cy - r], [cx + r, cy + 2.0], t, ink);
+                }
+                Caption::Maximize => frame(g, cx, cy, r),
+                Caption::Close => {
+                    g.line([cx - r, cy - r], [cx + r, cy + r], t, ink);
+                    g.line([cx - r, cy + r], [cx + r, cy - r], t, ink);
+                }
+            }
         }
     }
 
@@ -614,6 +739,43 @@ mod tests {
         l.set_modifiers(Modifiers::empty()); // Ctrl отпустили раньше буквы
         let want = HotKey::new(Some(Modifiers::CONTROL), Code::KeyS);
         assert_eq!(l.key(KeyCode::KeyS, false, &mut s), Some(Action::Bind(want)));
+    }
+
+    #[test]
+    fn window_buttons_and_dragging() {
+        for margin in [[0.0, 0.0], [75.0, 0.0], [0.0, 300.0]] {
+            for page in [false, true] {
+                let (mut l, mut s) = launcher();
+                l.margin = margin;
+                l.now = 5.0;
+                if page {
+                    l.gallery = Some(Gallery::new(Vec::new(), Default::default(), true));
+                }
+                for (c, want) in CAPTIONS.into_iter().zip([Action::Minimize, Action::Maximize, Action::Close]) {
+                    let [x, y, w, h] = l.caption_area(c);
+                    l.move_mouse([x + w * 0.5, y + h * 0.5], &mut s);
+                    assert_eq!(l.press(&mut s), None);
+                    assert_eq!(l.release(&mut s), Some(want));
+                }
+                l.move_mouse([300.0, 10.0], &mut s);
+                assert_eq!(l.press(&mut s), Some(Action::Drag));
+                assert_eq!(l.release(&mut s), None);
+                assert_eq!(l.press(&mut s), Some(Action::Maximize), "два раза подряд");
+                assert_eq!(l.press(&mut s), Some(Action::Drag), "третий — снова тащим");
+            }
+        }
+    }
+
+    #[test]
+    fn title_area_does_not_cover_items() {
+        let (mut l, _) = launcher();
+        for item in ITEMS {
+            let [x, y, w, h] = item.area();
+            for p in [[x, y], [x + w - 1.0, y], [x, y + h - 1.0], [x + w - 1.0, y + h - 1.0]] {
+                l.mouse = p;
+                assert!(!l.on_bar() && l.caption_under_mouse().is_none(), "{item:?}");
+            }
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub struct Demo {
 
 impl Demo {
     pub fn new(screen: Rect, style: Style) -> Self {
-        let hint = "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА   /   PRTSCN — СНОВА".into();
+        let hint = "КЛИК — ОКНО   /   ENTER — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into();
         Demo {
             overlay: Overlay::new(vec![screen], screen.center(), hint, style),
             screen,

@@ -29,7 +29,7 @@ use glutin::{
 };
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use scene::{Overlay, Status};
+use scene::{Overlay, Pane, Status};
 use settings::{hotkey_name, is_typing_key, Settings};
 use std::{
     ffi::CString,
@@ -244,6 +244,7 @@ impl Gl {
         let attrs = Window::default_attributes()
             .with_title("Lunashot")
             .with_visible(false)
+            .with_decorations(false) // рамку и кнопки лаунчер рисует сам
             .with_resizable(false)
             .with_window_icon(icon)
             .with_position(at)
@@ -470,6 +471,7 @@ impl App {
         panel.last = Some(now);
         Gl::target(&gl.context, &panel.surface);
         let window = [size.width as i32, size.height as i32];
+        panel.ui.maximized = panel.window.is_maximized();
         panel.ui.frame(&mut gl.gfx, dt, window, &self.settings, self.active, &self.update);
         let _ = panel.surface.swap_buffers(&gl.context);
         // Без фокуса картинка замирает и не занимает видеокарту.
@@ -567,6 +569,16 @@ impl App {
                 }
             }
             Some(Action::Gallery(choice)) => self.gallery_choice(choice),
+            Some(a @ (Action::Minimize | Action::Maximize | Action::Drag)) => {
+                let Some(window) = self.panel.as_ref().map(|p| &p.window) else { return };
+                match a {
+                    Action::Minimize => window.set_minimized(true),
+                    Action::Maximize => window.set_maximized(!window.is_maximized()),
+                    _ => {
+                        let _ = window.drag_window();
+                    }
+                }
+            }
             Some(Action::Close) => {
                 self.close_panel();
                 self.restart_if_idle(el);
@@ -662,23 +674,27 @@ impl App {
         let Some(gl) = &self.gl else { return Ok(()) };
         let windows = apps::Windows::now();
         let shot = capture::grab_desktop(gl.gfx.max_shot())?;
-        let mut hint: String = if shot.screens.len() > 1 {
-            "КЛИК — МОНИТОР   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ   /   ESC — ОТМЕНА".into()
+        let panes = windows.panes(shot.x, shot.y, shot.w, shot.h);
+        let many = shot.screens.len() > 1;
+        let screen = if many { "МОНИТОР" } else { "ВЕСЬ ЭКРАН" };
+        let mut hint = if panes.is_empty() {
+            format!("КЛИК — {screen}")
         } else {
-            "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into()
+            format!("КЛИК — ОКНО   /   TAB — ДРУГОЕ ОКНО   /   ENTER — {screen}")
         };
-        if let Some(k) = self.active {
-            hint += &format!("   /   {} — СНОВА", hotkey_name(&k).to_uppercase());
+        if many {
+            hint += "   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ";
         }
-        self.open(shot, windows, hint);
+        self.open(shot, windows, panes, hint + "   /   ESC — ОТМЕНА");
         Ok(())
     }
 
-    fn open(&mut self, shot: Shot, windows: apps::Windows, hint: String) {
+    fn open(&mut self, shot: Shot, windows: apps::Windows, panes: Vec<Pane>, hint: String) {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
         let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
+        overlay.attach(panes);
         // Клавишу S саму по себе могли назначить для снимка: тогда до оверлея она не дойдёт.
         let taken = self.active == Some(HotKey::new(None, Code::KeyS));
         if output::site_linked() && !taken {
@@ -751,7 +767,8 @@ impl App {
         let Some(s) = &self.session else { return };
         let rgba = s.shot.crop_rgba(rect);
         let [x, y] = rect.center();
-        let app = s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32);
+        let app = s.overlay.picked.clone();
+        let app = app.unwrap_or_else(|| s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32));
         let to_site = s.overlay.to_site();
         let proxy = self.proxy.clone();
         self.join_worker();
@@ -947,6 +964,9 @@ impl ApplicationHandler<Event> for App {
                 }
                 _ => {}
             },
+            WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(_, y), .. } if y != 0.0 => {
+                s.overlay.jump(if y < 0.0 { 1 } else { -1 });
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
@@ -957,6 +977,7 @@ impl ApplicationHandler<Event> for App {
                     }
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
+                    Key::Named(NamedKey::Tab) => s.overlay.jump(1),
                     // По месту на клавиатуре: в русской раскладке это «Ы».
                     _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyS) => s.overlay.toggle_site(),
                     _ => {}
