@@ -489,8 +489,8 @@ impl App {
         let action = match event {
             WindowEvent::CursorMoved { position, .. } => {
                 let size = panel.window.inner_size();
-                let k = launcher::SIZE[1] / size.height.max(1) as f32;
-                ui.move_mouse([position.x as f32 * k, position.y as f32 * k], s);
+                let frame = launcher::Frame::new([size.width as i32, size.height as i32]);
+                ui.move_mouse(frame.point(position.x, position.y), s);
                 None
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {

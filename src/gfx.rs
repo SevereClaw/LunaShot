@@ -121,6 +121,8 @@ pub struct Gfx {
     density: f32, // пикселей окна на единицу координат
     tex: [f32; 2], // размер снимка
     from: [f32; 2], // какая точка снимка лежит в начале координат
+    /// Сдвиг следующих фигур; `view` его сбрасывает.
+    pub shift: [f32; 2],
     w: f32,
     h: f32,
 }
@@ -215,6 +217,7 @@ impl Gfx {
                 density: 1.0,
                 tex: [1.0; 2],
                 from: [0.0; 2],
+                shift: [0.0; 2],
                 w: 1.0,
                 h: 1.0,
             })
@@ -292,6 +295,7 @@ impl Gfx {
     pub fn view(&mut self, area: [i32; 4], size: [f32; 2], from: [f32; 2]) {
         self.flush();
         self.from = from;
+        self.shift = [0.0; 2];
         [self.w, self.h] = size;
         self.density = area[3] as f32 / size[1];
         unsafe { self.gl.viewport(area[0], area[1], area[2], area[3]) }
@@ -378,7 +382,7 @@ impl Gfx {
     pub fn vertex(&mut self, p: [f32; 3], uv: [f32; 2], c: Color, fill: Fill) {
         let c = if matches!(fill, Fill::Solid | Fill::Glyph) { self.look.apply(c) } else { c };
         self.verts.extend_from_slice(&[
-            p[0], p[1], p[2], uv[0], uv[1], c[0], c[1], c[2], c[3], fill as i32 as f32,
+            p[0] + self.shift[0], p[1] + self.shift[1], p[2], uv[0], uv[1], c[0], c[1], c[2], c[3], fill as i32 as f32,
         ]);
     }
 

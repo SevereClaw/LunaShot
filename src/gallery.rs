@@ -69,7 +69,9 @@ fn caption(p: &Path) -> (String, String) {
     let file = name(p);
     let part = |a: usize, b: usize| file.get(a..b).unwrap_or_default();
     let when = format!("{}.{}.{}  {}:{}", part(8, 10), part(5, 7), part(0, 4), part(11, 13), part(14, 16));
-    let app = p.parent().map(name).filter(|d| d != "Lunashot").unwrap_or_default();
+    // Программа известна, если снимок лежит в `месяц\программа`, а не прямо в корне.
+    let filed = p.ancestors().nth(2).is_some_and(|m| name(m).starts_with(part(0, 7)));
+    let app = p.parent().filter(|_| filed).map(name).unwrap_or_default();
     (app, when)
 }
 
@@ -301,12 +303,12 @@ impl Gallery {
         }
     }
 
-    pub fn draw(&mut self, g: &mut Gfx, dt: f32, size: [f32; 2], note: Option<&str>) {
+    pub fn draw(&mut self, g: &mut Gfx, dt: f32, size: [f32; 2], [mx, my]: [f32; 2], note: Option<&str>) {
         self.now += dt;
         let id = Xf::new(0.0, 0.0, 0.0, 1.0);
-        g.rect(0.0, 0.0, size[0], size[1], fade(INK, 0.86));
-        g.slab(id, -20.0, 24.0, 330.0, 84.0, 24.0, AZURE);
-        g.slab(id, -20.0, 18.0, 320.0, 84.0, 24.0, WHITE);
+        g.rect(-mx, -my, size[0] + mx, size[1] + my, fade(INK, 0.86));
+        g.slab(id, -20.0 - mx, 24.0, 330.0 + mx, 84.0, 24.0, AZURE);
+        g.slab(id, -20.0 - mx, 18.0, 320.0 + mx, 84.0, 24.0, WHITE);
         g.text(id, 40.0, 86.0, Face::Black, 78.0, "СНИМКИ", NAVY);
         let count = match (self.shots.len(), self.picked.len()) {
             (0, _) => String::new(),
@@ -488,6 +490,8 @@ mod tests {
     fn captions() {
         let want = ("Chrome".to_string(), "25.12.2026  18:30".to_string());
         assert_eq!(caption(&shot(7)), want);
-        assert_eq!(caption(Path::new("Lunashot/2026-12-25_18-30-00.png")).0, "");
+        assert_eq!(caption(Path::new("Pictures/Lunashot/2026-12-25_18-30-00.png")).0, "");
+        let own = "Lunashot/2026-12 Декабрь/Lunashot/2026-12-25_18-30-00.png";
+        assert_eq!(caption(Path::new(own)).0, "Lunashot", "снимок самого лаунчера");
     }
 }

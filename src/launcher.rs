@@ -13,6 +13,28 @@ use global_hotkey::hotkey::{HotKey, Modifiers};
 use winit::keyboard::KeyCode;
 
 pub const SIZE: [f32; 2] = [1120.0, 680.0];
+
+/// Где в окне лежит разметка: масштаб и поля по бокам в условных единицах.
+/// Пропорции сохраняются при любом размере окна, поля закрывает фон.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub scale: f32,
+    pub margin: [f32; 2],
+}
+
+impl Frame {
+    pub fn new(window: [i32; 2]) -> Self {
+        let [w, h] = window.map(|v| v.max(1) as f32);
+        let scale = (w / SIZE[0]).min(h / SIZE[1]);
+        Frame { scale, margin: [(w / scale - SIZE[0]) * 0.5, (h / scale - SIZE[1]) * 0.5] }
+    }
+
+    /// Точка разметки под пикселем окна.
+    pub fn point(&self, x: f64, y: f64) -> [f32; 2] {
+        [x as f32 / self.scale - self.margin[0], y as f32 / self.scale - self.margin[1]]
+    }
+}
+
 const STAGE: [f32; 4] = [592.0, 40.0, 488.0, 288.0]; // место под живой показ
 const TRACK: (f32, f32) = (234.0, 384.0); // дорожка ползунка внутри строки
 
@@ -371,20 +393,28 @@ impl Launcher {
     ) {
         self.now += dt;
         g.begin();
-        g.view([0, 0, window[0], window[1]], SIZE, [0.0; 2]);
+        let f = Frame::new(window);
+        let [mx, my] = f.margin;
+        g.view([0, 0, window[0], window[1]], [SIZE[0] + mx * 2.0, SIZE[1] + my * 2.0], [0.0; 2]);
+        g.shift = f.margin;
         g.look = s.style.look();
         g.screen_pass(ScreenPass { mode: 1, time: self.now, wipe: 0.0, sel: [0.0; 4], ripple: [0.0, 0.0, 100.0] });
 
         if let Some(gallery) = &mut self.gallery {
-            gallery.draw(g, dt, SIZE, self.note.as_deref());
+            gallery.draw(g, dt, SIZE, f.margin, self.note.as_deref());
             return g.flush();
         }
 
         let id = Xf::new(0.0, 0.0, 0.0, 1.0);
-        g.slab(id, -140.0, 0.0, 700.0, SIZE[1], 60.0, fade(CYAN, 0.9));
-        g.slab(id, -150.0, 0.0, 700.0, SIZE[1], 60.0, fade(INK, 0.93));
-        g.slab(id, -20.0, 24.0, 420.0, 84.0, 24.0, AZURE);
-        g.slab(id, -20.0, 18.0, 410.0, 84.0, 24.0, WHITE);
+        // Левая панель тянется до краёв окна, наклон кромки прежний.
+        let tall = SIZE[1] + my * 2.0;
+        let slope = 60.0 / SIZE[1];
+        for (edge, color) in [(560.0, fade(CYAN, 0.9)), (550.0, fade(INK, 0.93))] {
+            let left = -150.0 - mx - slope * tall;
+            g.slab(id, left, -my, edge - slope * my - left, tall, slope * tall, color);
+        }
+        g.slab(id, -20.0 - mx, 24.0, 420.0 + mx, 84.0, 24.0, AZURE);
+        g.slab(id, -20.0 - mx, 18.0, 410.0 + mx, 84.0, 24.0, WHITE);
         g.text(id, 40.0, 86.0, Face::Black, 78.0, "LUNASHOT", NAVY);
         g.text(id, 426.0, 86.0, Face::Semi, 28.0, update::VERSION, CYAN);
 
@@ -410,9 +440,8 @@ impl Launcher {
         let (x, y) = (STAGE[0] + (STAGE[2] - w) * 0.5, STAGE[1] + (STAGE[3] - h) * 0.5);
         g.rect(x + 8.0, y + 8.0, x + w + 14.0, y + h + 14.0, AZURE);
         g.rect(x - 4.0, y - 4.0, x + w + 4.0, y + h + 4.0, WHITE);
-        let px = window[1] as f32 / SIZE[1];
-        let snap = |v: f32| (v * px).round() as i32;
-        let area = [snap(x), window[1] - snap(y + h), snap(w), snap(h)];
+        let snap = |v: f32| (v * f.scale).round() as i32;
+        let area = [snap(x + mx), window[1] - snap(y + h + my), snap(w), snap(h)];
         self.demo.overlay.style = s.style;
         if !self.demo.frame(g, dt, area) {
             self.demo = Demo::new(self.shot, s.style);
@@ -585,6 +614,19 @@ mod tests {
         l.set_modifiers(Modifiers::empty()); // Ctrl отпустили раньше буквы
         let want = HotKey::new(Some(Modifiers::CONTROL), Code::KeyS);
         assert_eq!(l.key(KeyCode::KeyS, false, &mut s), Some(Action::Bind(want)));
+    }
+
+    #[test]
+    fn any_window_keeps_proportions() {
+        assert_eq!(Frame::new([1120, 680]), Frame { scale: 1.0, margin: [0.0; 2] });
+        // Развёрнуто на экране 1920×1080 с панелью задач, и на вертикальном мониторе.
+        for window in [[1920, 1027], [1080, 1850]] {
+            let f = Frame::new(window);
+            let [x, y] = f.margin;
+            assert!(x >= 0.0 && y >= 0.0 && x.min(y) < 0.01, "поля только с двух сторон");
+            let [cx, cy] = f.point(window[0] as f64 / 2.0, window[1] as f64 / 2.0);
+            assert!((cx - SIZE[0] / 2.0).abs() < 0.01 && (cy - SIZE[1] / 2.0).abs() < 0.01);
+        }
     }
 
     #[test]
