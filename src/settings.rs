@@ -108,7 +108,7 @@ impl Settings {
             let v = v.trim();
             match key.trim() {
                 "hotkey" => {
-                    if let Some(k) = v.parse().ok().filter(|k| check_hotkey(k).is_ok()) {
+                    if let Some(k) = v.parse().ok() {
                         out.hotkey = k;
                     }
                 }
@@ -130,16 +130,12 @@ impl Settings {
     }
 }
 
-/// Одиночную букву занимать нельзя: она перестанет печататься во всех программах.
-pub fn check_hotkey(k: &HotKey) -> Result<(), &'static str> {
+/// Клавиша, которой обычно печатают: занятая снимком, она перестаёт работать в других программах.
+pub fn is_typing_key(k: &HotKey) -> bool {
     let name = k.key.to_string();
     let function = name.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
-    let alone = function || matches!(k.key, Code::PrintScreen | Code::Pause | Code::ScrollLock | Code::Insert);
-    if alone || k.mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) {
-        Ok(())
-    } else {
-        Err("Добавь Ctrl, Alt или Win")
-    }
+    let spare = function || matches!(k.key, Code::PrintScreen | Code::Pause | Code::ScrollLock | Code::Insert);
+    !spare && !k.mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
 }
 
 /// Название сочетания для человека: «Ctrl+Shift+F12».
@@ -214,26 +210,28 @@ mod tests {
 
     #[test]
     fn broken_values_fall_back_to_defaults() {
-        let s = Settings::parse("мусор\nhue = NaN\nspeed = 900\nflash = да\nhotkey = KeyA\nband = false");
+        let s = Settings::parse("мусор\nhue = NaN\nspeed = 900\nflash = да\nhotkey = что-то\nband = false");
         let want = Style { speed: Style::SPEED.1, band: false, ..Style::default() };
         assert_eq!(s, Settings { style: want, ..Settings::default() });
         assert_eq!(Settings::load(Path::new("нет такого файла")), Settings::default());
     }
 
     #[test]
-    fn every_function_key_can_be_saved() {
-        for key in [Code::F1, Code::F12, Code::F13, Code::F24, Code::PrintScreen, Code::Pause, Code::ScrollLock, Code::Insert] {
+    fn keys_without_modifiers_can_be_saved() {
+        for key in [Code::F1, Code::F24, Code::PrintScreen, Code::Pause, Code::KeyA, Code::Digit4, Code::Space, Code::Backquote] {
             let k = HotKey::new(None, key);
-            assert!(check_hotkey(&k).is_ok(), "{k}");
+            assert_eq!(Settings::parse(&format!("hotkey = {k}")).hotkey, k);
             assert_eq!(k.to_string().parse::<HotKey>().unwrap(), k);
         }
     }
 
     #[test]
-    fn typing_keys_need_a_modifier() {
-        assert!(check_hotkey(&HotKey::new(None, Code::KeyA)).is_err());
-        assert!(check_hotkey(&HotKey::new(Some(Modifiers::SHIFT), Code::KeyA)).is_err());
-        assert!(check_hotkey(&HotKey::new(Some(Modifiers::META), Code::KeyA)).is_ok());
+    fn typing_keys_are_recognized() {
+        assert!(is_typing_key(&HotKey::new(None, Code::KeyA)));
+        assert!(is_typing_key(&HotKey::new(Some(Modifiers::SHIFT), Code::KeyA)));
+        assert!(!is_typing_key(&HotKey::new(Some(Modifiers::META), Code::KeyA)));
+        assert!(!is_typing_key(&HotKey::new(None, Code::F9)));
+        assert!(!is_typing_key(&HotKey::new(None, Code::PrintScreen)));
         let k = HotKey::new(Some(Modifiers::SHIFT | Modifiers::CONTROL), Code::KeyS);
         assert_eq!(hotkey_name(&k), "Ctrl+Shift+S");
     }

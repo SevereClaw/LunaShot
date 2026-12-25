@@ -88,7 +88,7 @@ impl Demo {
             o.set_status(Status {
                 ok: true,
                 title: "СОХРАНЕНО".into(),
-                detail: "Lunashot\\2026-12-25_00-00-00.png   +   в буфере обмена".into(),
+                detail: "Chrome\\2026-12-25_00-00-00.png   +   в буфере обмена".into(),
             });
         }
         o.frame(g, dt, |_| area)

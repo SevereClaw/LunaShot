@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Lunashot: скриншотер, живущий в трее.
 
+mod apps;
 mod capture;
 mod gfx;
 mod launcher;
@@ -27,7 +28,7 @@ use glutin::{
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scene::{Overlay, Status};
-use settings::{hotkey_name, Settings};
+use settings::{hotkey_name, is_typing_key, Settings};
 use std::{
     ffi::CString,
     num::NonZeroU32,
@@ -66,7 +67,7 @@ const EXTRA_ROWS: i32 = 1;
 /// Первая проверка обновлений после запуска и следующие.
 const FIRST_CHECK: Duration = Duration::from_secs(10);
 const NEXT_CHECK: Duration = Duration::from_secs(6 * 3600);
-/// Сколько ждать между закрытием лаунчера и снимком.
+/// Сколько ждать между исчезновением лаунчера и снимком.
 const CLOSE_PAUSE: Duration = Duration::from_millis(150);
 
 enum Event {
@@ -100,10 +101,13 @@ struct Panel {
     ui: Launcher,
     last: Option<Instant>,
     focused: bool,
+    /// Спрятано на время снимка и вернётся после него.
+    hidden: bool,
 }
 
 struct Session {
     shot: Shot,
+    windows: apps::Windows,
     overlay: Overlay,
     last: Option<Instant>,
     /// Окно уже обрезано до одного монитора.
@@ -230,7 +234,7 @@ impl Gl {
         self.context.make_current(&surface).map_err(|e| e.to_string())?;
         let _ = surface.set_swap_interval(&self.context, SwapInterval::Wait(NonZeroU32::MIN));
         let ui = Launcher::new(shot.screens[0], settings.style);
-        Ok(Panel { surface, window, ui, last: None, focused: true })
+        Ok(Panel { surface, window, ui, last: None, focused: true, hidden: false })
     }
 }
 
@@ -358,6 +362,10 @@ impl App {
         let before = std::mem::replace(&mut self.settings.hotkey, key);
         self.register_hotkey();
         if self.active == Some(key) {
+            if let Some(panel) = self.panel.as_mut().filter(|_| is_typing_key(&key)) {
+                let name = hotkey_name(&key);
+                panel.ui.note = Some(format!("{name} теперь делает снимок и не работает в других программах"));
+            }
             return self.save();
         }
         self.settings.hotkey = before;
@@ -380,6 +388,9 @@ impl App {
             return Ok(()); // идёт снимок
         }
         if let Some(panel) = &self.panel {
+            if panel.hidden {
+                return Ok(()); // вот-вот начнётся снимок, после него окно вернётся само
+            }
             panel.window.set_minimized(false);
             panel.window.focus_window();
             return Ok(());
@@ -411,8 +422,23 @@ impl App {
         }
     }
 
+    /// Возвращает лаунчер, спрятанный на время снимка.
+    fn restore_panel(&mut self) {
+        let Some(panel) = self.panel.as_mut().filter(|p| p.hidden) else { return };
+        panel.hidden = false;
+        panel.window.set_visible(true);
+        self.draw_panel();
+        if let Some(panel) = &self.panel {
+            cloak(&panel.window, false);
+            panel.window.focus_window();
+        }
+    }
+
     fn draw_panel(&mut self) {
         let (Some(gl), Some(panel), None) = (&mut self.gl, &mut self.panel, &self.session) else { return };
+        if panel.hidden {
+            return;
+        }
         let size = panel.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return; // свёрнуто
@@ -445,7 +471,7 @@ impl App {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
                 ElementState::Pressed => ui.press(s),
-                ElementState::Released => ui.release(),
+                ElementState::Released => ui.release(s),
             },
             WindowEvent::ModifiersChanged(m) => {
                 ui.set_modifiers(modifiers(m.state()));
@@ -487,10 +513,11 @@ impl App {
             }
             Some(Action::Shoot) => {
                 // Окно должно исчезнуть с экрана до захвата, а место под ним — перерисоваться.
-                if let Some(panel) = &self.panel {
+                if let Some(panel) = &mut self.panel {
                     cloak(&panel.window, true);
+                    panel.window.set_visible(false);
+                    panel.hidden = true;
                 }
-                self.close_panel();
                 let p = self.proxy.clone();
                 thread::spawn(move || {
                     unsafe { DwmFlush() };
@@ -544,6 +571,7 @@ impl App {
             return Ok(());
         }
         let Some(gl) = &self.gl else { return Ok(()) };
+        let windows = apps::Windows::now();
         let shot = capture::grab_desktop(gl.gfx.max_shot())?;
         let mut hint: String = if shot.screens.len() > 1 {
             "КЛИК — МОНИТОР   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ   /   ESC — ОТМЕНА".into()
@@ -553,16 +581,18 @@ impl App {
         if let Some(k) = self.active {
             hint += &format!("   /   {} — СНОВА", hotkey_name(&k).to_uppercase());
         }
-        self.open(shot, hint);
+        self.open(shot, windows, hint);
         Ok(())
     }
 
-    fn open(&mut self, shot: Shot, hint: String) {
+    fn open(&mut self, shot: Shot, windows: apps::Windows, hint: String) {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
         let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
-        if output::site_linked() {
+        // Клавишу S саму по себе могли назначить для снимка: тогда до оверлея она не дойдёт.
+        let taken = self.active == Some(HotKey::new(None, Code::KeyS));
+        if output::site_linked() && !taken {
             overlay.allow_site();
         }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
@@ -573,7 +603,7 @@ impl App {
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        self.session = Some(Session { shot, overlay, last: None, clipped: false });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -624,11 +654,13 @@ impl App {
     fn deliver(&mut self, rect: capture::Rect) {
         let Some(s) = &self.session else { return };
         let rgba = s.shot.crop_rgba(rect);
+        let [x, y] = rect.center();
+        let app = s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32);
         let to_site = s.overlay.to_site();
         let proxy = self.proxy.clone();
         self.join_worker();
         self.worker = Some(thread::spawn(move || {
-            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, to_site)));
+            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, &app, to_site)));
         }));
     }
 
@@ -670,7 +702,8 @@ fn open_folder(dir: &std::path::Path) {
 pub fn describe(o: &output::Outcome) -> Status {
     let name = |p: &std::path::Path| {
         let file = p.file_name().unwrap_or_default().to_string_lossy();
-        format!("Lunashot\\{file}")
+        let app = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy();
+        format!("{app}\\{file}")
     };
     let mut status = match (&o.file, &o.clipboard) {
         (Ok(p), Ok(())) => Status {
@@ -722,6 +755,7 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Shoot => {
                 if let Err(e) = self.shoot() {
+                    self.restore_panel();
                     error(&format!("Снимок не получился: {e}"));
                 }
             }
@@ -746,7 +780,10 @@ impl ApplicationHandler<Event> for App {
                 }
                 self.restart_if_idle(el);
             }
-            Event::Idle => self.restart_if_idle(el),
+            Event::Idle => {
+                self.restore_panel();
+                self.restart_if_idle(el);
+            }
             Event::OpenFolder => open_folder(&output::folder()),
             Event::OpenSiteFolder => open_folder(&output::site_folder()),
             Event::ShareLatest => {
@@ -850,6 +887,8 @@ fn become_only_instance(wait: bool) -> bool {
 }
 
 fn main() {
+    // Без консоли сбой выглядел бы как молчаливое закрытие.
+    std::panic::set_hook(Box::new(|info| error(&format!("Программа сломалась и закроется.\n\n{info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let exe = match std::env::current_exe() {
