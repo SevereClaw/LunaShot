@@ -5,7 +5,7 @@ use crate::{
     gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
     preview::Demo,
     scene::{clamp01, AZURE, CYAN, INK, NAVY, WHITE},
-    settings::{check_hotkey, hotkey_name, modifiers_name, Settings, Style},
+    settings::{hotkey_name, modifiers_name, Settings, Style},
     update,
 };
 use global_hotkey::hotkey::{HotKey, Modifiers};
@@ -66,6 +66,8 @@ pub struct Launcher {
     mouse: [f32; 2],
     focus: Item,
     dragging: bool,
+    /// Кнопка мыши нажата на этой строке и ещё не отпущена.
+    pressed: Option<Item>,
     mods: Modifiers,
     capture: Option<Capture>,
     /// Сообщение внизу окна, до следующего действия.
@@ -153,6 +155,7 @@ impl Launcher {
             mouse: [-1.0; 2],
             focus: Shoot,
             dragging: false,
+            pressed: None,
             mods: Modifiers::empty(),
             capture: None,
             note: None,
@@ -177,7 +180,7 @@ impl Launcher {
         self.mouse = to;
         if self.dragging {
             self.drag(s);
-        } else if self.capture.is_none() {
+        } else if self.capture.is_none() && self.pressed.is_none() {
             self.focus = self.under_mouse().unwrap_or(self.focus);
         }
     }
@@ -198,13 +201,23 @@ impl Launcher {
         if self.focus.slider(&mut s.style).is_some() {
             self.dragging = true;
             self.drag(s);
-            return None;
+        } else {
+            self.pressed = Some(self.focus);
         }
-        self.activate(s)
+        None
     }
 
-    pub fn release(&mut self) -> Option<Action> {
-        std::mem::take(&mut self.dragging).then_some(Action::Save)
+    /// Кнопки срабатывают на отпускании: спрятанное с зажатой кнопкой окно
+    /// не отдало бы мышь оверлею.
+    pub fn release(&mut self, s: &mut Settings) -> Option<Action> {
+        if std::mem::take(&mut self.dragging) {
+            return Some(Action::Save);
+        }
+        let item = self.pressed.take()?;
+        if self.under_mouse() != Some(item) {
+            return None; // палец увели в сторону
+        }
+        self.activate(s)
     }
 
     pub fn blur(&mut self) -> Option<Action> {
@@ -212,7 +225,8 @@ impl Launcher {
         if self.capture.take().is_some() {
             return Some(Action::StopCapture);
         }
-        self.release()
+        self.pressed = None;
+        std::mem::take(&mut self.dragging).then_some(Action::Save)
     }
 
     pub fn set_modifiers(&mut self, mods: Modifiers) {
@@ -288,11 +302,11 @@ impl Launcher {
                 return Some(Action::StopCapture);
             }
             let key = format!("{code:?}").parse::<HotKey>().ok();
-            let combo = key.map(|k| HotKey::new(Some(self.mods), k.key));
-            let checked = combo.ok_or("Эта клавиша не подходит").and_then(|k| check_hotkey(&k).map(|()| k));
-            match checked {
-                Ok(k) => self.capture = Some(Capture { held: Some(k) }),
-                Err(e) => self.note = Some(e.into()),
+            match key {
+                Some(k) => {
+                    self.capture = Some(Capture { held: Some(HotKey::new(Some(self.mods), k.key)) })
+                }
+                None => self.note = Some("Эта клавиша не подходит".into()),
             }
         }
         if down {
@@ -327,7 +341,7 @@ impl Launcher {
             self.draw_item(g, item, s, active, state);
         }
         let hint = self.note.as_deref().unwrap_or(if self.capture.is_some() {
-            "Нажми новое сочетание. Esc — оставить прежнее"
+            "Нажми клавишу или сочетание. Esc — оставить прежнее"
         } else {
             "Стрелки и Enter — управление   /   Esc — закрыть"
         });
@@ -473,7 +487,8 @@ mod tests {
     fn click(l: &mut Launcher, s: &mut Settings, item: Item) -> Option<Action> {
         let [x, y, w, h] = item.area();
         l.move_mouse([x + w * 0.5, y + h * 0.5], s);
-        l.press(s).or(l.release())
+        assert_eq!(l.press(s), None, "до отпускания ничего не происходит");
+        l.release(s)
     }
 
     #[test]
@@ -498,7 +513,7 @@ mod tests {
         l.press(&mut s);
         l.move_mouse([5000.0, 0.0], &mut s); // за край окна
         assert_eq!(s.style.speed, Style::SPEED.1);
-        assert_eq!(l.release(), Some(Action::Save));
+        assert_eq!(l.release(&mut s), Some(Action::Save));
         l.move_mouse([0.0, 0.0], &mut s);
         assert_eq!(s.style.speed, Style::SPEED.1, "кнопка уже отпущена");
         assert_eq!(l.key(KeyCode::ArrowLeft, true, &mut s), Some(Action::Save));
@@ -513,15 +528,32 @@ mod tests {
     fn hotkey_is_bound_on_release() {
         let (mut l, mut s) = launcher();
         assert_eq!(click(&mut l, &mut s, Hotkey), Some(Action::StartCapture));
-        assert_eq!(l.key(KeyCode::KeyS, true, &mut s), None);
-        assert!(l.note.is_some(), "буква без модификатора");
-        assert_eq!(l.key(KeyCode::KeyS, false, &mut s), None);
         l.set_modifiers(Modifiers::CONTROL);
         assert_eq!(l.key(KeyCode::ControlLeft, true, &mut s), None);
         assert_eq!(l.key(KeyCode::KeyS, true, &mut s), None);
         l.set_modifiers(Modifiers::empty()); // Ctrl отпустили раньше буквы
         let want = HotKey::new(Some(Modifiers::CONTROL), Code::KeyS);
         assert_eq!(l.key(KeyCode::KeyS, false, &mut s), Some(Action::Bind(want)));
+    }
+
+    #[test]
+    fn leaving_a_button_cancels_the_click() {
+        let (mut l, mut s) = launcher();
+        let [x, y, ..] = Shoot.area();
+        l.move_mouse([x + 5.0, y + 5.0], &mut s);
+        l.press(&mut s);
+        l.move_mouse([x + 5.0, y - 20.0], &mut s);
+        assert_eq!(l.release(&mut s), None);
+    }
+
+    #[test]
+    fn single_key_needs_no_modifier() {
+        for (code, key) in [(KeyCode::KeyS, Code::KeyS), (KeyCode::Space, Code::Space), (KeyCode::Backquote, Code::Backquote)] {
+            let (mut l, mut s) = launcher();
+            click(&mut l, &mut s, Hotkey);
+            assert_eq!(l.key(code, true, &mut s), None);
+            assert_eq!(l.key(code, false, &mut s), Some(Action::Bind(HotKey::new(None, key))));
+        }
     }
 
     #[test]
