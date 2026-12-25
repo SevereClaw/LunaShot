@@ -3,18 +3,22 @@
 
 mod capture;
 mod gfx;
+mod launcher;
 mod output;
 mod preview;
 mod scene;
+mod settings;
+mod update;
 
 use capture::Shot;
 use gfx::Gfx;
+use launcher::{Action, Launcher};
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use glutin::{
-    config::{ConfigTemplateBuilder, GlConfig},
+    config::{Config, ConfigTemplateBuilder, GlConfig},
     context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext, Version},
     display::{GetGlDisplay, GlDisplay},
     prelude::*,
@@ -23,37 +27,58 @@ use glutin::{
 use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scene::{Overlay, Status};
-use std::{ffi::CString, num::NonZeroU32, sync::Arc, thread::JoinHandle, time::Instant};
+use settings::{hotkey_name, Settings};
+use std::{
+    ffi::CString,
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND},
-    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK},
-    System::Threading::CreateMutexW,
+    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0},
+    Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
+    Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK},
+    System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
     UI::WindowsAndMessaging::{
-        MessageBoxW, SetWindowPos, HWND_TOPMOST, MB_ICONERROR, MB_ICONINFORMATION, SWP_NOACTIVATE,
+        AllowSetForegroundWindow, MessageBoxW, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
+        MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
     },
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
+    dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    keyboard::{Key, NamedKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::windows::WindowAttributesExtWindows,
-    window::{CursorIcon, Window, WindowId, WindowLevel},
+    window::{CursorIcon, Icon, Window, WindowId, WindowLevel},
 };
 
 /// Окно на строку выше экрана: иначе драйвер включает эксклюзивный
 /// полноэкранный режим и монитор моргает чёрным.
 const EXTRA_ROWS: i32 = 1;
+/// Первая проверка обновлений после запуска и следующие.
+const FIRST_CHECK: Duration = Duration::from_secs(10);
+const NEXT_CHECK: Duration = Duration::from_secs(6 * 3600);
+/// Сколько ждать между закрытием лаунчера и снимком.
+const CLOSE_PAUSE: Duration = Duration::from_millis(150);
 
 enum Event {
     Shoot,
+    OpenLauncher,
     OpenFolder,
     Quit,
+    /// Пора проверить обновления.
+    Tick,
+    Update(update::State),
+    /// Снимок закончен, экран свободен.
+    Idle,
     Done(output::Outcome),
 }
 
@@ -61,31 +86,53 @@ struct Gl {
     window: Window,
     context: PossiblyCurrentContext,
     surface: Surface<WindowSurface>,
+    config: Config,
     gfx: Gfx,
+}
+
+/// Окно лаунчера. Рисует тем же контекстом, что и оверлей.
+struct Panel {
+    surface: Surface<WindowSurface>, // до окна: освобождается раньше него
+    window: Window,
+    ui: Launcher,
+    last: Option<Instant>,
+    focused: bool,
 }
 
 struct Session {
     shot: Shot,
     overlay: Overlay,
     last: Option<Instant>,
+    /// Окно уже обрезано до одного монитора.
+    clipped: bool,
 }
 
 struct App {
     proxy: EventLoopProxy<Event>,
+    settings: Settings,
+    exe: PathBuf,
+    update: update::State,
+    /// Проверку попросил человек: о неудаче надо сказать подробно.
+    update_asked: bool,
     gl: Option<Gl>,
+    panel: Option<Panel>,
     session: Option<Session>,
     worker: Option<JoinHandle<()>>,
     hotkeys: Option<GlobalHotKeyManager>,
-    hotkey_name: Option<&'static str>,
+    /// Клавиша, которая работает сейчас: из настроек или запасная.
+    active: Option<HotKey>,
     tray: Option<TrayIcon>,
     show_on_start: bool,
     preview: Option<preview::Args>,
 }
 
-pub fn message(text: &str, error: bool) {
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
-    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Lunashot").as_ptr(), icon) };
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn error(text: &str) {
+    let flags = MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND;
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Lunashot").as_ptr(), flags) };
 }
 
 fn hwnd(window: &Window) -> HWND {
@@ -141,7 +188,47 @@ fn create_gl(el: &ActiveEventLoop) -> Result<Gl, String> {
             display.get_proc_address(&CString::new(s).unwrap_or_default())
         })
     };
-    Ok(Gl { window, context, surface, gfx: Gfx::new(gl)? })
+    Ok(Gl { window, context, surface, config, gfx: Gfx::new(gl)? })
+}
+
+impl Gl {
+    /// Направляет рисование в нужное окно. Вызывать перед каждым кадром, даже если окно
+    /// то же: скрытое и показанное снова, оно иначе может остаться чёрным.
+    fn target(context: &PossiblyCurrentContext, surface: &Surface<WindowSurface>) {
+        let _ = context.make_current(surface);
+    }
+
+    fn create_panel(&self, el: &ActiveEventLoop, shot: &Shot, settings: &Settings) -> Result<Panel, String> {
+        let [w, h] = launcher::SIZE;
+        let monitor = el
+            .available_monitors()
+            .find(|m| m.position() == PhysicalPosition::new(shot.x, shot.y))
+            .or_else(|| el.primary_monitor());
+        let dpi = monitor.map_or(1.0, |m| m.scale_factor() as f32);
+        // На маленьком экране окно уменьшается целиком вместе с содержимым.
+        let scale = dpi.min(shot.w as f32 * 0.94 / w).min(shot.h as f32 * 0.86 / h);
+        let size = PhysicalSize::new((w * scale) as u32, (h * scale) as u32);
+        let at = PhysicalPosition::new(
+            shot.x + (shot.w as i32 - size.width as i32) / 2,
+            shot.y + (shot.h as i32 - size.height as i32) / 3,
+        );
+        let icon = Icon::from_rgba(include_bytes!("../assets/tray.rgba").to_vec(), 32, 32).ok();
+        let attrs = Window::default_attributes()
+            .with_title("Lunashot")
+            .with_visible(false)
+            .with_resizable(false)
+            .with_window_icon(icon)
+            .with_position(at)
+            .with_inner_size(size);
+        let window = glutin_winit::finalize_window(el, attrs, &self.config).map_err(|e| e.to_string())?;
+        let sa = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
+        let surface = unsafe { self.config.display().create_window_surface(&self.config, &sa) }
+            .map_err(|e| e.to_string())?;
+        self.context.make_current(&surface).map_err(|e| e.to_string())?;
+        let _ = surface.set_swap_interval(&self.context, SwapInterval::Wait(NonZeroU32::MIN));
+        let ui = Launcher::new(shot.screens[0], settings.style);
+        Ok(Panel { surface, window, ui, last: None, focused: true })
+    }
 }
 
 impl App {
@@ -154,17 +241,7 @@ impl App {
             return Ok(());
         }
 
-        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
-        for (key, name) in [
-            (HotKey::new(None, Code::PrintScreen), "PrtScn"),
-            (HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F12), "Ctrl+Shift+F12"),
-        ] {
-            if manager.register(key).is_ok() {
-                self.hotkey_name = Some(name);
-                break;
-            }
-        }
-        self.hotkeys = Some(manager);
+        self.hotkeys = Some(GlobalHotKeyManager::new().map_err(|e| e.to_string())?);
         let p = self.proxy.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state == HotKeyState::Pressed {
@@ -173,15 +250,19 @@ impl App {
         }));
 
         let shoot = MenuItem::new("Сделать снимок", true, None);
+        let launcher = MenuItem::new("Открыть лаунчер", true, None);
         let folder = MenuItem::new("Открыть папку со снимками", true, None);
         let quit = MenuItem::new("Выход", true, None);
-        let menu = Menu::with_items(&[&shoot, &folder, &PredefinedMenuItem::separator(), &quit])
+        let menu = Menu::with_items(&[&shoot, &launcher, &folder, &PredefinedMenuItem::separator(), &quit])
             .map_err(|e| e.to_string())?;
-        let (shoot, folder, quit) = (shoot.into_id(), folder.into_id(), quit.into_id());
+        let (shoot, launcher, folder, quit) =
+            (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
         let p = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let event = if e.id == shoot {
                 Event::Shoot
+            } else if e.id == launcher {
+                Event::OpenLauncher
             } else if e.id == folder {
                 Event::OpenFolder
             } else if e.id == quit {
@@ -208,26 +289,257 @@ impl App {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
-                .with_tooltip(format!("Lunashot — {}", self.hotkey_name.unwrap_or("клик по значку")))
                 .with_icon(icon)
                 .build()
                 .map_err(|e| e.to_string())?,
         );
+        self.register_hotkey();
+
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            thread::sleep(FIRST_CHECK);
+            while p.send_event(Event::Tick).is_ok() {
+                thread::sleep(NEXT_CHECK);
+            }
+        });
+        // Повторный запуск программы открывает лаунчер уже работающей.
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            let event = show_event();
+            while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                if p.send_event(Event::OpenLauncher).is_err() {
+                    break;
+                }
+            }
+        });
         if self.show_on_start {
-            self.shoot()?;
+            self.open_panel(el)?;
         }
         Ok(())
+    }
+
+    /// Занимает клавишу из настроек, а если она занята — запасную.
+    fn register_hotkey(&mut self) {
+        self.free_hotkey();
+        let Some(manager) = &self.hotkeys else { return };
+        let spare = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F12);
+        self.active = [self.settings.hotkey, spare].into_iter().find(|k| manager.register(*k).is_ok());
+        let name = self.active.map_or("клик по значку".into(), |k| hotkey_name(&k));
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(format!("Lunashot — {name}")));
+        }
+        if let Some(panel) = self.panel.as_mut().filter(|_| self.active != Some(self.settings.hotkey)) {
+            let wanted = hotkey_name(&self.settings.hotkey);
+            panel.ui.note = Some(format!("{wanted} занята другой программой. Сейчас работает: {name}"));
+        }
+    }
+
+    fn free_hotkey(&mut self) {
+        if let (Some(manager), Some(key)) = (&self.hotkeys, self.active.take()) {
+            let _ = manager.unregister(key);
+        }
+    }
+
+    /// Меняет клавишу снимка. Занятая другой программой не сохраняется.
+    fn bind(&mut self, key: HotKey) {
+        let before = std::mem::replace(&mut self.settings.hotkey, key);
+        self.register_hotkey();
+        if self.active == Some(key) {
+            return self.save();
+        }
+        self.settings.hotkey = before;
+        self.register_hotkey();
+        if let Some(panel) = &mut self.panel {
+            panel.ui.note = Some(format!("{} занята другой программой", hotkey_name(&key)));
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.settings.save(&settings::path()) {
+            if let Some(panel) = &mut self.panel {
+                panel.ui.note = Some(format!("Настройки не сохранились: {e}"));
+            }
+        }
+    }
+
+    fn open_panel(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        if self.session.is_some() {
+            return Ok(()); // идёт снимок
+        }
+        if let Some(panel) = &self.panel {
+            panel.window.set_minimized(false);
+            panel.window.focus_window();
+            return Ok(());
+        }
+        let Some(gl) = &mut self.gl else { return Ok(()) };
+        let shot = capture::grab_monitor_under_cursor()?;
+        gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
+        self.panel = Some(gl.create_panel(el, &shot, &self.settings)?);
+        self.draw_panel();
+        if let Some(panel) = &self.panel {
+            panel.window.set_visible(true);
+            panel.window.focus_window();
+        }
+        if self.active != Some(self.settings.hotkey) {
+            self.register_hotkey(); // вдруг клавишу освободили; если нет — окно скажет об этом
+        }
+        Ok(())
+    }
+
+    fn close_panel(&mut self) {
+        let (Some(gl), Some(panel)) = (&mut self.gl, self.panel.take()) else { return };
+        Gl::target(&gl.context, &gl.surface);
+        drop(panel);
+        if self.session.is_none() {
+            gl.gfx.drop_shot();
+        }
+        if self.active.is_none() {
+            self.register_hotkey(); // окно закрыли посреди выбора клавиши
+        }
+    }
+
+    fn draw_panel(&mut self) {
+        let (Some(gl), Some(panel), None) = (&mut self.gl, &mut self.panel, &self.session) else { return };
+        let size = panel.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return; // свёрнуто
+        }
+        let now = Instant::now();
+        let dt = panel.last.map_or(0.0, |l| (now - l).as_secs_f32().min(0.05));
+        panel.last = Some(now);
+        Gl::target(&gl.context, &panel.surface);
+        let window = [size.width as i32, size.height as i32];
+        panel.ui.frame(&mut gl.gfx, dt, window, &self.settings, self.active, &self.update);
+        let _ = panel.surface.swap_buffers(&gl.context);
+        // Без фокуса картинка замирает и не занимает видеокарту.
+        if panel.focused {
+            panel.window.request_redraw();
+        }
+    }
+
+    fn panel_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        if let WindowEvent::RedrawRequested = event {
+            return self.draw_panel();
+        }
+        let Some(panel) = &mut self.panel else { return };
+        let (ui, s) = (&mut panel.ui, &mut self.settings);
+        let action = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let size = panel.window.inner_size();
+                let k = launcher::SIZE[1] / size.height.max(1) as f32;
+                ui.move_mouse([position.x as f32 * k, position.y as f32 * k], s);
+                None
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
+                ElementState::Pressed => ui.press(s),
+                ElementState::Released => ui.release(),
+            },
+            WindowEvent::ModifiersChanged(m) => {
+                ui.set_modifiers(modifiers(m.state()));
+                None
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => match event.physical_key {
+                PhysicalKey::Code(code) if !event.repeat || code_repeats(code) => {
+                    ui.key(code, event.state == ElementState::Pressed, s)
+                }
+                _ => None,
+            },
+            WindowEvent::Focused(on) => {
+                panel.focused = on;
+                panel.last = None;
+                if on { None } else { ui.blur() }
+            }
+            WindowEvent::CloseRequested => Some(Action::Close),
+            _ => return,
+        };
+        panel.window.request_redraw();
+        match action {
+            None => {}
+            Some(Action::Save) => {
+                self.save();
+                if self.settings.auto_update && self.update == update::State::Idle {
+                    self.check_update(true);
+                }
+            }
+            Some(Action::StartCapture) => self.free_hotkey(),
+            Some(Action::StopCapture) => self.register_hotkey(),
+            Some(Action::Bind(key)) => self.bind(key),
+            Some(Action::Update) => {
+                self.update_asked = true;
+                match self.update {
+                    update::State::Ready(_) => self.restart(el),
+                    update::State::Available(_) => self.check_update(true),
+                    _ => self.check_update(self.settings.auto_update),
+                }
+            }
+            Some(Action::Shoot) => {
+                // Окно должно исчезнуть с экрана до захвата, а место под ним — перерисоваться.
+                if let Some(panel) = &self.panel {
+                    cloak(&panel.window, true);
+                }
+                self.close_panel();
+                let p = self.proxy.clone();
+                thread::spawn(move || {
+                    unsafe { DwmFlush() };
+                    thread::sleep(CLOSE_PAUSE);
+                    let _ = p.send_event(Event::Shoot);
+                });
+            }
+            Some(Action::Close) => {
+                self.close_panel();
+                self.restart_if_idle(el);
+            }
+        }
+    }
+
+    fn check_update(&mut self, install: bool) {
+        if self.update.busy() || matches!(self.update, update::State::Ready(_)) {
+            return;
+        }
+        self.update = update::State::Checking;
+        let (exe, p) = (self.exe.clone(), self.proxy.clone());
+        thread::spawn(move || {
+            update::run(&exe, install, |s| {
+                let _ = p.send_event(Event::Update(s));
+            })
+        });
+    }
+
+    /// Новая версия уже на месте старой: переходим на неё, когда никому не помешаем.
+    fn restart_if_idle(&mut self, el: &ActiveEventLoop) {
+        let ready = matches!(self.update, update::State::Ready(_));
+        if ready && self.session.is_none() && self.panel.is_none() {
+            self.restart(el);
+        }
+    }
+
+    fn restart(&mut self, el: &ActiveEventLoop) {
+        self.join_worker();
+        let mut cmd = std::process::Command::new(&self.exe);
+        cmd.arg("--restart");
+        if self.panel.is_none() {
+            cmd.arg("--tray");
+        }
+        match cmd.spawn() {
+            Ok(_) => el.exit(),
+            Err(e) => self.update = update::State::Failed(format!("Не удалось перезапуститься: {e}")),
+        }
     }
 
     fn shoot(&mut self) -> Result<(), String> {
         if self.session.is_some() {
             return Ok(());
         }
-        let shot = capture::grab_monitor_under_cursor()?;
-        let hint = match self.hotkey_name {
-            Some(k) => format!("КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА   /   {} — СНОВА", k.to_uppercase()),
-            None => "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into(),
+        let Some(gl) = &self.gl else { return Ok(()) };
+        let shot = capture::grab_desktop(gl.gfx.max_shot())?;
+        let mut hint: String = if shot.screens.len() > 1 {
+            "КЛИК — МОНИТОР   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ   /   ESC — ОТМЕНА".into()
+        } else {
+            "КЛИК — ВЕСЬ ЭКРАН   /   ESC — ОТМЕНА".into()
         };
+        if let Some(k) = self.active {
+            hint += &format!("   /   {} — СНОВА", hotkey_name(&k).to_uppercase());
+        }
         self.open(shot, hint);
         Ok(())
     }
@@ -236,15 +548,16 @@ impl App {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
-        let overlay = Overlay::new(shot.w, shot.h, mouse, hint);
+        let overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
         cloak(&gl.window, true);
+        unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
         // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        self.session = Some(Session { shot, overlay, last: None });
+        self.session = Some(Session { shot, overlay, last: None, clipped: false });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -259,15 +572,36 @@ impl App {
         // Подвисший кадр не должен «съедать» анимацию.
         let dt = s.last.map_or(0.0, |l| (now - l).as_secs_f32().min(0.05));
         s.last = Some(now);
-        gl.gfx.begin(EXTRA_ROWS);
-        let alive = s.overlay.frame(&mut gl.gfx, dt);
+        Gl::target(&gl.context, &gl.surface);
+        gl.gfx.begin();
+        let bottom = EXTRA_ROWS + s.shot.h as i32;
+        let area = |m: capture::Rect| [m.x as i32, bottom - (m.y + m.h) as i32, m.w as i32, m.h as i32];
+        let alive = s.overlay.frame(&mut gl.gfx, dt, area);
         let _ = gl.surface.swap_buffers(&gl.context);
+        if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
+            // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
+            s.clipped = true;
+            let (x, y) = (m.x as i32, m.y as i32);
+            unsafe {
+                let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
+                SetWindowRgn(hwnd(&gl.window), region, 1);
+            }
+        }
         if alive {
             gl.window.request_redraw();
         } else {
             gl.window.set_visible(false);
-            gl.gfx.drop_shot();
+            let screen = s.overlay.screen();
             self.session = None;
+            if let Some(panel) = &mut self.panel {
+                // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
+                panel.ui.set_shot(screen, self.settings.style);
+                panel.last = None;
+                panel.window.request_redraw();
+            } else {
+                gl.gfx.drop_shot();
+            }
+            let _ = self.proxy.send_event(Event::Idle);
         }
     }
 
@@ -276,7 +610,7 @@ impl App {
         let rgba = s.shot.crop_rgba(rect);
         let proxy = self.proxy.clone();
         self.join_worker();
-        self.worker = Some(std::thread::spawn(move || {
+        self.worker = Some(thread::spawn(move || {
             let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h)));
         }));
     }
@@ -286,6 +620,20 @@ impl App {
             let _ = w.join();
         }
     }
+}
+
+fn modifiers(m: ModifiersState) -> Modifiers {
+    let mut out = Modifiers::empty();
+    out.set(Modifiers::CONTROL, m.control_key());
+    out.set(Modifiers::SHIFT, m.shift_key());
+    out.set(Modifiers::ALT, m.alt_key());
+    out.set(Modifiers::META, m.super_key());
+    out
+}
+
+/// Удержание имеет смысл только для стрелок: крутить ползунок и ходить по списку.
+fn code_repeats(code: KeyCode) -> bool {
+    matches!(code, KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight)
 }
 
 fn place(window: &Window, shot: &Shot) {
@@ -330,7 +678,7 @@ impl ApplicationHandler<Event> for App {
             return;
         }
         if let Err(e) = self.start(el) {
-            message(&e, true);
+            error(&e);
             return el.exit();
         }
         if let (Some(args), Some(gl)) = (self.preview.take(), &mut self.gl) {
@@ -346,24 +694,52 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Shoot => {
                 if let Err(e) = self.shoot() {
-                    message(&format!("Снимок не получился: {e}"), true);
+                    error(&format!("Снимок не получился: {e}"));
                 }
             }
+            Event::OpenLauncher => {
+                if let Err(e) = self.open_panel(el) {
+                    error(&format!("Лаунчер не открылся: {e}"));
+                }
+            }
+            Event::Tick => {
+                if self.settings.auto_update {
+                    self.update_asked = false;
+                    self.check_update(true);
+                }
+            }
+            Event::Update(state) => {
+                self.update = state;
+                if let Some(panel) = &mut self.panel {
+                    if let (update::State::Failed(e), true) = (&self.update, self.update_asked) {
+                        panel.ui.note = Some(e.clone());
+                    }
+                    panel.window.request_redraw();
+                }
+                self.restart_if_idle(el);
+            }
+            Event::Idle => self.restart_if_idle(el),
             Event::OpenFolder => {
                 let dir = output::folder();
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer").arg(dir).spawn();
             }
             Event::Done(outcome) => {
-                if let Some(s) = &mut self.session {
-                    s.overlay.set_status(describe(&outcome));
+                let shown = self.session.as_mut().is_some_and(|s| s.overlay.set_status(describe(&outcome)));
+                // Без анимации об удаче молчим, а о неудаче сообщаем обычным окном.
+                if !shown && (outcome.file.is_err() || outcome.clipboard.is_err()) {
+                    let s = describe(&outcome);
+                    error(&format!("{}\n{}", s.title, s.detail));
                 }
             }
             Event::Quit => el.exit(),
         }
     }
 
-    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.panel.as_ref().is_some_and(|p| p.window.id() == id) {
+            return self.panel_event(el, event);
+        }
         if let WindowEvent::RedrawRequested = event {
             return self.draw();
         }
@@ -388,7 +764,8 @@ impl ApplicationHandler<Event> for App {
             {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => s.overlay.dismiss(),
-                    Key::Named(NamedKey::Enter) => taken = s.overlay.take_full(),
+                    Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
+                    Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     _ => {}
                 }
             }
@@ -403,41 +780,77 @@ impl ApplicationHandler<Event> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.join_worker(); // дождаться записи файла
+        update::settle();
+        self.close_panel();
         self.tray = None;
+    }
+}
+
+/// Событие Windows, которым второй экземпляр просит первый показать лаунчер.
+fn show_event() -> HANDLE {
+    unsafe { CreateEventW(std::ptr::null(), 0, 0, wide("Lunashot.ShowLauncher").as_ptr()) }
+}
+
+/// `false` — программа уже запущена. После обновления ждём, пока закроется прежняя версия.
+fn become_only_instance(wait: bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(if wait { 15 } else { 0 });
+    loop {
+        unsafe {
+            let mutex = CreateMutexW(std::ptr::null(), 0, wide("Lunashot.SingleInstance").as_ptr());
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return true; // мьютекс живёт до конца процесса
+            }
+            CloseHandle(mutex);
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return error(&e.to_string()),
+    };
     let preview = preview::Args::parse(&args);
     if preview.is_none() {
-        // Второй экземпляр не нужен: горячая клавиша уже занята первым.
-        let name: Vec<u16> = "Lunashot.SingleInstance\0".encode_utf16().collect();
-        let already = unsafe {
-            CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            GetLastError() == ERROR_ALREADY_EXISTS
-        };
-        if already {
-            return message("Lunashot уже запущен — ищите луну в трее.", false);
+        if !become_only_instance(has("--restart")) {
+            if !has("--tray") {
+                unsafe {
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    SetEvent(show_event());
+                }
+            }
+            return;
         }
+        update::clean(&exe);
     }
     let el = match EventLoop::<Event>::with_user_event().build() {
         Ok(el) => el,
-        Err(e) => return message(&e.to_string(), true),
+        Err(e) => return error(&e.to_string()),
     };
     el.set_control_flow(ControlFlow::Wait);
     let mut app = App {
         proxy: el.create_proxy(),
+        settings: Settings::load(&settings::path()),
+        exe,
+        update: update::State::Idle,
+        update_asked: false,
         gl: None,
+        panel: None,
         session: None,
         worker: None,
         hotkeys: None,
-        hotkey_name: None,
+        active: None,
         tray: None,
-        show_on_start: !args.iter().any(|a| a == "--tray"),
+        show_on_start: !has("--tray"),
         preview,
     };
     if let Err(e) = el.run_app(&mut app) {
-        message(&e.to_string(), true);
+        error(&e.to_string());
     }
 }

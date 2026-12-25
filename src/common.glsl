@@ -1,4 +1,5 @@
 #version 330 core
+uniform mat3 u_tint; // поворот оттенка из настроек
 // Двухцветная «тёмная» версия экрана: яркость -> тёмно-синий .. лазурь.
 vec3 tone(vec3 c) {
     float l = dot(c, vec3(0.299, 0.587, 0.114));
@@ -6,7 +7,7 @@ vec3 tone(vec3 c) {
     vec3 a = vec3(0.004, 0.025, 0.13);
     vec3 b = vec3(0.02, 0.21, 0.80);
     vec3 d = vec3(0.36, 0.80, 1.0);
-    return l < 0.5 ? mix(a, b, l * 2.0) : mix(b, d, l * 2.0 - 1.0);
+    return clamp(u_tint * (l < 0.5 ? mix(a, b, l * 2.0) : mix(b, d, l * 2.0 - 1.0)), 0.0, 1.0);
 }
 vec2 hash2(vec2 p) {
     p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));

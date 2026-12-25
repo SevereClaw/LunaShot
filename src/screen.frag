@@ -1,11 +1,14 @@
 in vec2 v_px;
 out vec4 o;
 uniform vec2 u_res;
+uniform vec2 u_from;      // точка снимка в начале координат
 uniform float u_time;
 uniform int u_mode;      // 0 выбор области, 1 водная сцена, 2 шторка возврата
 uniform float u_wipe;    // 0..1
 uniform vec4 u_sel;      // x0 y0 x1 y1
 uniform vec3 u_ripple;   // центр и время от удара
+uniform float u_water;   // яркость бликов
+uniform float u_bubbles; // 0 или 1
 uniform sampler2D u_shot;
 
 float unit() { return u_res.y / 1080.0; }
@@ -17,6 +20,7 @@ float edge() {
     float span = u_res.x + skew + 520.0 * unit();
     return x - (u_wipe * span - 260.0 * unit());
 }
+vec3 tinted(vec3 c) { return clamp(u_tint * c, 0.0, 1.0); }
 // Цветные полосы у кромки. a = 0 там, где полос нет.
 vec4 bands(float d) {
     d /= unit();
@@ -27,17 +31,16 @@ vec4 bands(float d) {
     return vec4(0.0);
 }
 
-vec3 selecting() {
-    vec3 shot = texelFetch(u_shot, ivec2(v_px), 0).rgb;
+vec3 selecting(vec3 shot) {
     float d = edge();
     vec4 b = bands(d);
-    if (b.a > 0.0) return b.rgb;
+    if (b.a > 0.0) return tinted(b.rgb);
     if (d > 0.0) return shot;
     if (v_px.x >= u_sel.x && v_px.y >= u_sel.y && v_px.x < u_sel.z && v_px.y < u_sel.w)
         return shot;
     vec2 p = v_px / (190.0 * unit());
     vec3 c = tone(shot) * 0.86;
-    c += vec3(0.10, 0.42, 0.75) * caustic(p, u_time * 0.8) * 0.42;
+    c += tinted(vec3(0.10, 0.42, 0.75)) * caustic(p, u_time * 0.8) * 0.42 * u_water;
     float vy = v_px.y / u_res.y;
     return c * mix(1.0, 0.62, vy * vy);
 }
@@ -57,7 +60,7 @@ vec3 ocean() {
     float s = (p.x + p.y * 0.42) / 1920.0;
     float rays = sin(s * 19.0 + u_time * 0.5) * 0.5 + sin(s * 43.0 - u_time * 0.35) * 0.5;
     col += vec3(0.10, 0.28, 0.34) * smoothstep(0.15, 1.0, rays) * (1.0 - uv.y);
-    col += vec3(0.38, 0.52, 0.40) * caustic(p / 260.0, u_time) * mix(0.95, 0.45, uv.y);
+    col += vec3(0.38, 0.52, 0.40) * caustic(p / 260.0, u_time) * mix(0.95, 0.45, uv.y) * u_water;
 
     // Луна.
     vec2 m = p - vec2(u_res.x / unit() - 330.0, 270.0);
@@ -76,20 +79,22 @@ vec3 ocean() {
         float rad = 0.03 + 0.07 * h.x;
         float bd = length(fract(q) - 0.2 - 0.6 * h);
         float ring = smoothstep(0.018, 0.0, abs(bd - rad)) + 0.18 * step(bd, rad);
-        col += vec3(0.6, 0.85, 0.9) * ring * step(0.62, h.y) * 0.6;
+        col += vec3(0.6, 0.85, 0.9) * ring * step(0.62, h.y) * 0.6 * u_bubbles;
     }
     col += vec3(0.5, 0.8, 0.9) * max(wave, 0.0) * 0.55;
-    return col;
+    return tinted(col);
 }
 
 void main() {
-    if (u_mode == 0) o = vec4(selecting(), 1.0);
+    // При показе один к одному это ровно пиксель снимка, в уменьшенном окне — сглаженный.
+    vec3 shot = texture(u_shot, (v_px + u_from) / vec2(textureSize(u_shot, 0))).rgb;
+    if (u_mode == 0) o = vec4(selecting(shot), 1.0);
     else if (u_mode == 1) o = vec4(ocean(), 1.0);
     else {
         float d = edge();
         vec4 b = bands(d);
-        if (b.a > 0.0) o = b;
-        else if (d <= 0.0) o = vec4(texelFetch(u_shot, ivec2(v_px), 0).rgb, 1.0);
+        if (b.a > 0.0) o = vec4(tinted(b.rgb), 1.0);
+        else if (d <= 0.0) o = vec4(shot, 1.0);
         else discard;
     }
 }
