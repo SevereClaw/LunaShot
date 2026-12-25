@@ -23,21 +23,6 @@ impl Args {
     }
 }
 
-fn load(path: &PathBuf) -> Result<(Vec<u8>, u32, u32), String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
-    dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut r = dec.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; r.output_buffer_size().ok_or("слишком большая картинка")?];
-    let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    if info.color_type != png::ColorType::Rgba {
-        return Err("нужен цветной PNG".into());
-    }
-    buf.truncate(info.buffer_size());
-    buf.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
-    Ok((buf, info.width, info.height))
-}
-
 /// Показательный снимок: курсор сам выделяет область и отпускает кнопку.
 pub struct Demo {
     pub overlay: Overlay,
@@ -96,7 +81,8 @@ impl Demo {
 }
 
 pub fn run(args: Args, window: &Window, g: &mut Gfx) -> Result<(), String> {
-    let (bgra, w, h) = load(&args.image)?;
+    let (mut bgra, w, h) = output::read_png(&args.image)?;
+    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
     crate::place(window, &crate::capture::Shot { x: 0, y: 0, w, h, bgra: Vec::new(), screens: Vec::new() });
     g.set_shot(&bgra, w, h);

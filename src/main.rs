@@ -3,6 +3,7 @@
 
 mod apps;
 mod capture;
+mod gallery;
 mod gfx;
 mod launcher;
 mod output;
@@ -13,6 +14,7 @@ mod update;
 
 use capture::Shot;
 use gfx::Gfx;
+use gallery::{Choice, Gallery};
 use launcher::{Action, Launcher};
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
@@ -32,7 +34,7 @@ use settings::{hotkey_name, is_typing_key, Settings};
 use std::{
     ffi::CString,
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -44,17 +46,18 @@ use tray_icon::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0},
     Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
-    Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK},
+    Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, MessageBoxW, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
+        AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
         MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
     },
 };
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::windows::WindowAttributesExtWindows,
@@ -83,6 +86,8 @@ enum Event {
     Update(update::State),
     /// Снимок закончен, экран свободен.
     Idle,
+    /// Миниатюра для страницы снимков прочитана.
+    Thumb(PathBuf, Result<(Vec<u8>, u32, u32), String>),
     Done(output::Outcome),
 }
 
@@ -112,6 +117,8 @@ struct Session {
     last: Option<Instant>,
     /// Окно уже обрезано до одного монитора.
     clipped: bool,
+    /// Закрыт клавишей Esc или правой кнопкой.
+    dismissed: bool,
 }
 
 struct App {
@@ -155,6 +162,19 @@ fn cloak(window: &Window, on: bool) {
     unsafe { DwmSetWindowAttribute(hwnd(window), DWMWA_CLOAK as u32, &v as *const i32 as _, 4) };
 }
 
+/// Окна появляются и исчезают мгновенно, без анимации Windows: скрытие оверлея
+/// не должно выглядеть так, будто перед человеком закрыли программу.
+fn no_transitions(window: &Window) {
+    let v: i32 = 1;
+    let key = DWMWA_TRANSITIONS_FORCEDISABLED as u32;
+    unsafe { DwmSetWindowAttribute(hwnd(window), key, &v as *const i32 as _, 4) };
+}
+
+/// Esc или кнопка мыши ещё зажаты.
+fn still_held() -> bool {
+    [VK_ESCAPE, VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0)
+}
+
 fn create_gl(el: &ActiveEventLoop) -> Result<Gl, String> {
     // Сразу в размер монитора, чтобы буфер кадра не пересоздавался при первом показе.
     let mut size = el
@@ -180,6 +200,7 @@ fn create_gl(el: &ActiveEventLoop) -> Result<Gl, String> {
         })
         .map_err(|e| e.to_string())?;
     let window = window.ok_or("окно не создано")?;
+    no_transitions(&window);
     let raw = window.window_handle().map_err(|e| e.to_string())?.as_raw();
     let display = config.display();
     let ctx = ContextAttributesBuilder::new()
@@ -414,6 +435,7 @@ impl App {
         let (Some(gl), Some(panel)) = (&mut self.gl, self.panel.take()) else { return };
         Gl::target(&gl.context, &gl.surface);
         drop(panel);
+        gl.gfx.drop_thumbs();
         if self.session.is_none() {
             gl.gfx.drop_shot();
         }
@@ -454,6 +476,7 @@ impl App {
         if panel.focused {
             panel.window.request_redraw();
         }
+        self.load_thumbs();
     }
 
     fn panel_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
@@ -461,6 +484,7 @@ impl App {
             return self.draw_panel();
         }
         let Some(panel) = &mut self.panel else { return };
+        let back = matches!(event, WindowEvent::Focused(true));
         let (ui, s) = (&mut panel.ui, &mut self.settings);
         let action = match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -473,6 +497,13 @@ impl App {
                 ElementState::Pressed => ui.press(s),
                 ElementState::Released => ui.release(s),
             },
+            WindowEvent::MouseWheel { delta, .. } => {
+                ui.scroll(match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y,
+                    MouseScrollDelta::PixelDelta(p) => -p.y as f32 / 100.0,
+                });
+                None
+            }
             WindowEvent::ModifiersChanged(m) => {
                 ui.set_modifiers(modifiers(m.state()));
                 None
@@ -492,6 +523,9 @@ impl App {
             _ => return,
         };
         panel.window.request_redraw();
+        if back {
+            self.refresh_gallery(); // пока нас не было, папку могли поменять
+        }
         match action {
             None => {}
             Some(Action::Save) => {
@@ -525,10 +559,65 @@ impl App {
                     let _ = p.send_event(Event::Shoot);
                 });
             }
+            Some(Action::OpenGallery) => {
+                self.join_worker(); // последний снимок может ещё записываться
+                let (shots, shared) = (output::shots(&output::folder()), output::shared(&output::site_folder()));
+                if let Some(panel) = &mut self.panel {
+                    panel.ui.gallery = Some(Gallery::new(shots, shared, output::site_linked()));
+                }
+            }
+            Some(Action::Gallery(choice)) => self.gallery_choice(choice),
             Some(Action::Close) => {
                 self.close_panel();
                 self.restart_if_idle(el);
             }
+        }
+    }
+
+    fn gallery_choice(&mut self, choice: Choice) {
+        let site = output::site_folder();
+        // Всё, что получилось, засчитывается; из ошибок показывается первая.
+        let each = |list: &[PathBuf], act: &dyn Fn(&Path) -> Result<(), String>, done: &str| {
+            let (good, bad): (Vec<_>, Vec<_>) = list.iter().map(|p| act(p)).partition(|r| r.is_ok());
+            match bad.into_iter().find_map(|r| r.err()) {
+                Some(e) => format!("{done}: {}, не получилось: {}. {e}", good.len(), list.len() - good.len()),
+                None => format!("{done}: {}", good.len()),
+            }
+        };
+        let note = match &choice {
+            Choice::Back => return,
+            Choice::Open(file) => return open_in_explorer(file),
+            Choice::Folder => return open_folder(&output::folder()),
+            Choice::NoSite => "Чтобы отправлять снимки на сайт, установи CyberSite".into(),
+            Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
+            Choice::Unshare(list) => each(list, &|p| output::unshare(p, &site), "Убрано с сайта"),
+        };
+        self.refresh_gallery();
+        if let Some(panel) = &mut self.panel {
+            panel.ui.note = Some(note);
+            if let (Some(gallery), false) = (&mut panel.ui.gallery, choice == Choice::NoSite) {
+                gallery.unpick();
+            }
+        }
+    }
+
+    /// Перечитывает папку, если открыта страница снимков.
+    fn refresh_gallery(&mut self) {
+        if let Some(gallery) = self.panel.as_mut().and_then(|p| p.ui.gallery.as_mut()) {
+            gallery.refresh(output::shots(&output::folder()), output::shared(&output::site_folder()));
+        }
+    }
+
+    /// Читает видимые миниатюры в фоне.
+    fn load_thumbs(&mut self) {
+        let Some(gallery) = self.panel.as_mut().and_then(|p| p.ui.gallery.as_mut()) else { return };
+        while let Some(path) = gallery.wanted() {
+            let p = self.proxy.clone();
+            thread::spawn(move || {
+                let picture = output::read_png(&path)
+                    .map(|(rgba, w, h)| output::shrink(&rgba, w, h, Gfx::THUMB));
+                let _ = p.send_event(Event::Thumb(path, picture));
+            });
         }
     }
 
@@ -603,7 +692,7 @@ impl App {
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -633,9 +722,16 @@ impl App {
                 SetWindowRgn(hwnd(&gl.window), region, 1);
             }
         }
-        if alive {
+        // Пока Esc или кнопка зажаты, оверлей держится прозрачной копией экрана:
+        // иначе отпускание и повторы достались бы программе под ним.
+        if alive || (s.dismissed && still_held()) {
             gl.window.request_redraw();
         } else {
+            cloak(&gl.window, true);
+            let ours = unsafe { GetForegroundWindow() } == hwnd(&gl.window);
+            if ours && !self.panel.as_ref().is_some_and(|p| p.hidden) {
+                s.windows.give_back();
+            }
             gl.window.set_visible(false);
             let screen = s.overlay.screen();
             self.session = None;
@@ -694,13 +790,18 @@ fn place(window: &Window, shot: &Shot) {
     }
 }
 
-fn open_folder(dir: &std::path::Path) {
+fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    open_in_explorer(dir);
+}
+
+/// Папку показывает «Проводник», картинку — программа для просмотра.
+fn open_in_explorer(path: &Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
 pub fn describe(o: &output::Outcome) -> Status {
-    let name = |p: &std::path::Path| {
+    let name = |p: &Path| {
         let file = p.file_name().unwrap_or_default().to_string_lossy();
         let app = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy();
         format!("{app}\\{file}")
@@ -784,6 +885,14 @@ impl ApplicationHandler<Event> for App {
                 self.restore_panel();
                 self.restart_if_idle(el);
             }
+            Event::Thumb(path, picture) => {
+                if let (Some(gl), Some(panel)) = (&mut self.gl, &mut self.panel) {
+                    if let Some(gallery) = &mut panel.ui.gallery {
+                        gallery.loaded(&mut gl.gfx, path, picture);
+                    }
+                    panel.window.request_redraw();
+                }
+            }
             Event::OpenFolder => open_folder(&output::folder()),
             Event::OpenSiteFolder => open_folder(&output::site_folder()),
             Event::ShareLatest => {
@@ -799,6 +908,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::Done(outcome) => {
+                self.refresh_gallery();
                 let shown = self.session.as_mut().is_some_and(|s| s.overlay.set_status(describe(&outcome)));
                 // Без анимации об удаче молчим, а о неудаче сообщаем обычным окном.
                 let lost = matches!(outcome.site, Some(Err(_)));
@@ -831,14 +941,20 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => s.overlay.press(),
                 (MouseButton::Left, ElementState::Released) => taken = s.overlay.release(),
-                (MouseButton::Right, ElementState::Pressed) => s.overlay.dismiss(),
+                (MouseButton::Right, ElementState::Pressed) => {
+                    s.dismissed = true;
+                    s.overlay.dismiss();
+                }
                 _ => {}
             },
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
                 match event.logical_key {
-                    Key::Named(NamedKey::Escape) => s.overlay.dismiss(),
+                    Key::Named(NamedKey::Escape) => {
+                        s.dismissed = true;
+                        s.overlay.dismiss();
+                    }
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     // По месту на клавиатуре: в русской раскладке это «Ы».

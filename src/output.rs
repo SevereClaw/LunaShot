@@ -2,8 +2,9 @@
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -36,9 +37,14 @@ pub fn site_linked() -> bool {
     dirs::config_dir().is_some_and(|d| d.join("CyberSite").is_dir())
 }
 
-/// Самый новый снимок: в папках месяцев и в корне, где лежат снимки прежних версий.
-/// Он уходит на сайт, поэтому чужие папки и файлы с другими именами не в счёт.
+/// Самый новый снимок.
 pub fn latest(root: &Path) -> Option<PathBuf> {
+    shots(root).into_iter().next()
+}
+
+/// Все снимки от новых к старым: в папках месяцев и в корне, где лежат снимки прежних версий.
+/// Они уходят на сайт, поэтому чужие папки и файлы с другими именами не в счёт.
+pub fn shots(root: &Path) -> Vec<PathBuf> {
     let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
     let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let month = |p: &PathBuf| {
@@ -53,7 +59,57 @@ pub fn latest(root: &Path) -> Option<PathBuf> {
     let programs = list(root).filter(month).flat_map(|m| list(&m)).filter(|p| p.is_dir());
     let filed = programs.flat_map(|d| list(&d));
     // Имена — это время, поэтому последнее по имени и есть самое новое.
-    list(root).chain(filed).filter(shot).max_by_key(name)
+    let mut all: Vec<PathBuf> = list(root).chain(filed).filter(shot).collect();
+    all.sort_by_cached_key(|p| std::cmp::Reverse(name(p)));
+    all
+}
+
+/// Имена снимков, которые сейчас на сайте.
+pub fn shared(dir: &Path) -> HashSet<String> {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".png")).collect()
+}
+
+/// Убирает с сайта копию снимка; сам снимок остаётся.
+pub fn unshare(file: &Path, dir: &Path) -> Result<(), String> {
+    fs::remove_file(dir.join(file.file_name().ok_or("у снимка нет имени")?)).map_err(|e| e.to_string())
+}
+
+/// Картинка в RGBA, строки сверху вниз.
+pub fn read_png(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut dec = png::Decoder::new(BufReader::new(file));
+    dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut r = dec.read_info().map_err(|e| e.to_string())?;
+    let mut buf = vec![0; r.output_buffer_size().ok_or("слишком большая картинка")?];
+    let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    if info.color_type != png::ColorType::Rgba {
+        return Err("нужен цветной PNG".into());
+    }
+    buf.truncate(info.buffer_size());
+    Ok((buf, info.width, info.height))
+}
+
+/// Уменьшает картинку, чтобы она вошла в `max`; пиксели усредняются.
+pub fn shrink(rgba: &[u8], w: u32, h: u32, max: (u32, u32)) -> (Vec<u8>, u32, u32) {
+    let k = (max.0 as f32 / w as f32).min(max.1 as f32 / h as f32);
+    if k >= 1.0 {
+        return (rgba.to_vec(), w, h);
+    }
+    let side = |v: u32, max: u32| ((v as f32 * k).round() as u32).clamp(1, max);
+    let (nw, nh) = (side(w, max.0), side(h, max.1));
+    let mut sum = vec![[0u32; 5]; (nw * nh) as usize];
+    for (y, row) in rgba.chunks_exact(w as usize * 4).enumerate() {
+        let to = (y as u64 * nh as u64 / h as u64) as usize * nw as usize;
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            let s = &mut sum[to + (x as u64 * nw as u64 / w as u64) as usize];
+            for i in 0..4 {
+                s[i] += p[i] as u32;
+            }
+            s[4] += 1;
+        }
+    }
+    (sum.iter().flat_map(|s| [0, 1, 2, 3].map(|i| (s[i] / s[4].max(1)) as u8)).collect(), nw, nh)
 }
 
 /// Кладёт копию снимка в папку сайта. Через временное имя: CyberSite не увидит недописанный файл.
@@ -155,7 +211,13 @@ mod tests {
         share(&first, &site).unwrap(); // второй раз — тот же файл, а не копия
         assert_eq!(fs::read_dir(&site).unwrap().count(), 1, "временных файлов не осталось");
         fs::write(site.join("2030-01-01_00-00-00.png"), "").unwrap();
-        assert_eq!(latest(&dir), Some(first), "папка сайта — не снимок");
+        assert_eq!(latest(&dir), Some(first.clone()), "папка сайта — не снимок");
+        assert_eq!(shots(&dir).len(), 3);
+        let copy = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(shared(&site).contains(&copy));
+        unshare(&first, &site).unwrap();
+        assert!(!shared(&site).contains(&copy) && first.exists(), "убрана только копия");
+        share(&first, &site).unwrap();
         assert!(share(&dir.join("нет такого.png"), &site).is_err());
         assert_eq!(fs::read_dir(&site).unwrap().count(), 2);
         fs::remove_dir_all(&dir).unwrap();
@@ -172,5 +234,16 @@ mod tests {
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03_1.png"));
         assert_eq!(shot("Рабочий стол"), month.join("Рабочий стол").join("2026-03-09_01-02-03.png"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_keeps_shape_and_colors() {
+        let red: Vec<u8> = [200, 0, 0, 255].repeat(1000 * 200);
+        let (px, w, h) = shrink(&red, 1000, 200, (480, 270));
+        assert_eq!((w, h, px.len()), (480, 96, 480 * 96 * 4));
+        assert!(px.chunks_exact(4).all(|p| p == [200, 0, 0, 255]));
+        assert_eq!(shrink(&[1, 2, 3, 4], 1, 1, (480, 270)), (vec![1, 2, 3, 4], 1, 1));
+        let (_, w, h) = shrink(&vec![0; 4 * 5000], 5000, 1, (480, 270)); // полоска в один пиксель
+        assert_eq!((w, h), (480, 1));
     }
 }
