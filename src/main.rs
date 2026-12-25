@@ -74,6 +74,9 @@ enum Event {
     Shoot,
     OpenLauncher,
     OpenFolder,
+    OpenSiteFolder,
+    /// Отправить на сайт последний снимок.
+    ShareLatest,
     Quit,
     /// Пора проверить обновления.
     Tick,
@@ -257,10 +260,16 @@ impl App {
         let launcher = MenuItem::new("Открыть лаунчер", true, None);
         let folder = MenuItem::new("Открыть папку со снимками", true, None);
         let quit = MenuItem::new("Выход", true, None);
-        let menu = Menu::with_items(&[&shoot, &launcher, &folder, &PredefinedMenuItem::separator(), &quit])
-            .map_err(|e| e.to_string())?;
+        let share = MenuItem::new("Последний снимок — на сайт", true, None);
+        let site = MenuItem::new("Снимки на сайте", true, None);
+        let menu = Menu::with_items(&[&shoot, &launcher, &folder]).map_err(|e| e.to_string())?;
+        if output::site_linked() {
+            menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site]).map_err(|e| e.to_string())?;
+        }
+        menu.append_items(&[&PredefinedMenuItem::separator(), &quit]).map_err(|e| e.to_string())?;
         let (shoot, launcher, folder, quit) =
             (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
+        let (share, site) = (share.into_id(), site.into_id());
         let p = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let event = if e.id == shoot {
@@ -269,6 +278,10 @@ impl App {
                 Event::OpenLauncher
             } else if e.id == folder {
                 Event::OpenFolder
+            } else if e.id == share {
+                Event::ShareLatest
+            } else if e.id == site {
+                Event::OpenSiteFolder
             } else if e.id == quit {
                 Event::Quit
             } else {
@@ -576,7 +589,12 @@ impl App {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
-        let overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
+        let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
+        // Если сама S делает снимок, до оверлея она не дойдёт: не обещаем её в подсказке.
+        let taken = self.active == Some(HotKey::new(None, Code::KeyS));
+        if output::site_linked() && !taken {
+            overlay.allow_site();
+        }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
         cloak(&gl.window, true);
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
@@ -638,10 +656,11 @@ impl App {
         let rgba = s.shot.crop_rgba(rect);
         let [x, y] = rect.center();
         let app = s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32);
+        let to_site = s.overlay.to_site();
         let proxy = self.proxy.clone();
         self.join_worker();
         self.worker = Some(thread::spawn(move || {
-            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, &app)));
+            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, &app, to_site)));
         }));
     }
 
@@ -675,13 +694,18 @@ fn place(window: &Window, shot: &Shot) {
     }
 }
 
+fn open_folder(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+}
+
 pub fn describe(o: &output::Outcome) -> Status {
     let name = |p: &std::path::Path| {
         let file = p.file_name().unwrap_or_default().to_string_lossy();
         let app = p.parent().and_then(|d| d.file_name()).unwrap_or_default().to_string_lossy();
         format!("{app}\\{file}")
     };
-    match (&o.file, &o.clipboard) {
+    let mut status = match (&o.file, &o.clipboard) {
         (Ok(p), Ok(())) => Status {
             ok: true,
             title: "СОХРАНЕНО".into(),
@@ -700,7 +724,13 @@ pub fn describe(o: &output::Outcome) -> Status {
         (Err(e), Err(_)) => {
             Status { ok: false, title: "НЕ СОХРАНЕНО".into(), detail: e.clone() }
         }
+    };
+    match &o.site {
+        Some(Ok(())) => status.detail += "   +   на сайт",
+        Some(Err(e)) => status.detail += &format!("   /   на сайт не отправлен: {e}"),
+        None => {}
     }
+    status
 }
 
 impl ApplicationHandler<Event> for App {
@@ -754,15 +784,25 @@ impl ApplicationHandler<Event> for App {
                 self.restore_panel();
                 self.restart_if_idle(el);
             }
-            Event::OpenFolder => {
-                let dir = output::folder();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            Event::OpenFolder => open_folder(&output::folder()),
+            Event::OpenSiteFolder => open_folder(&output::site_folder()),
+            Event::ShareLatest => {
+                self.join_worker(); // последний снимок может ещё записываться
+                let site = output::site_folder();
+                let sent = output::latest(&output::folder())
+                    .ok_or("снимков ещё нет".to_string())
+                    .and_then(|f| output::share(&f, &site));
+                match sent {
+                    // Папка показывает, что именно ушло; лишнее можно тут же удалить.
+                    Ok(_) => open_folder(&site),
+                    Err(e) => error(&format!("Снимок на сайт не отправлен: {e}")),
+                }
             }
             Event::Done(outcome) => {
                 let shown = self.session.as_mut().is_some_and(|s| s.overlay.set_status(describe(&outcome)));
                 // Без анимации об удаче молчим, а о неудаче сообщаем обычным окном.
-                if !shown && (outcome.file.is_err() || outcome.clipboard.is_err()) {
+                let lost = matches!(outcome.site, Some(Err(_)));
+                if !shown && (outcome.file.is_err() || outcome.clipboard.is_err() || lost) {
                     let s = describe(&outcome);
                     error(&format!("{}\n{}", s.title, s.detail));
                 }
@@ -801,6 +841,8 @@ impl ApplicationHandler<Event> for App {
                     Key::Named(NamedKey::Escape) => s.overlay.dismiss(),
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
+                    // По месту на клавиатуре: в русской раскладке это «Ы».
+                    _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyS) => s.overlay.toggle_site(),
                     _ => {}
                 }
             }

@@ -96,6 +96,8 @@ pub struct Overlay {
     hud: f32,
     phase: Phase,
     hint: String,
+    /// Отправить снимок на сайт. `None` — отправлять некому, и клавиши нет.
+    site: Option<bool>,
     pub style: Style,
 }
 
@@ -110,8 +112,25 @@ impl Overlay {
             hud: 1.0,
             phase: Phase::Select,
             hint,
+            site: None,
             style,
         }
+    }
+
+    /// Разрешает отправку на сайт. Каждый раз выключена: случайно снимок не уйдёт.
+    pub fn allow_site(&mut self) {
+        self.site = Some(false);
+    }
+
+    /// Включает и выключает отправку, пока снимок не сделан.
+    pub fn toggle_site(&mut self) {
+        if let (Phase::Select, Some(on)) = (&self.phase, &mut self.site) {
+            *on = !*on;
+        }
+    }
+
+    pub fn to_site(&self) -> bool {
+        self.site == Some(true)
     }
 
     pub fn press(&mut self) {
@@ -294,7 +313,7 @@ impl Overlay {
         // Размер — только на том мониторе, где курсор.
         if let Some(r) = rect.filter(|_| self.screen() == *m) {
             let [_, y0, x1, y1] = sel;
-            let label = format!("{} × {}", r.w, r.h);
+            let label = format!("{} × {}{}", r.w, r.h, if self.to_site() { "   НА САЙТ" } else { "" });
             let px = 34.0 * u;
             let (lw, lh) = (g.text_width(Face::Black, px, &label) + 44.0 * u, 46.0 * u);
             let lx = (x1 - lw).clamp(8.0 * u, w - lw - 20.0 * u);
@@ -325,14 +344,18 @@ impl Overlay {
         let k = out_back(span(self.now, 0.16, 0.38)) * hud;
         let a = clamp01(k * 1.2);
         let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
-        let title = "ВЫДЕЛИ ОБЛАСТЬ";
+        let title = if self.to_site() { "СНИМОК НА САЙТ" } else { "ВЫДЕЛИ ОБЛАСТЬ" };
+        let hint = match self.site {
+            None => self.hint.clone(),
+            Some(on) => format!("{}   /   S — {}", self.hint, if on { "НЕ НА САЙТ" } else { "НА САЙТ" }),
+        };
         let long = g.text_width(Face::Black, 100.0, title) + 190.0;
         g.slab(xf, -80.0, -150.0, long + 22.0, 116.0, 34.0, fade(AZURE, a));
         g.slab(xf, -80.0, -162.0, long, 116.0, 34.0, fade(INK, a));
         g.text(xf, 64.0, -69.0, Face::Black, 100.0, title, fade(WHITE, a));
-        let tw = g.text_width(Face::Semi, 27.0, &self.hint);
+        let tw = g.text_width(Face::Semi, 27.0, &hint);
         g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
-        g.text(xf, 66.0, -8.0, Face::Semi, 27.0, &self.hint, fade(NAVY, a));
+        g.text(xf, 66.0, -8.0, Face::Semi, 27.0, &hint, fade(NAVY, a));
 
         // Дата и настоящая фаза луны справа сверху.
         let k = out_back(span(self.now, 0.22, 0.38)) * hud;
@@ -730,6 +753,20 @@ mod tests {
     fn pair() -> Overlay {
         Overlay::new(vec![ONE, TWO], [0.0, 0.0], String::new(), Style::default())
     }
+    #[test]
+    fn site_is_off_until_asked() {
+        let mut o = overlay();
+        o.toggle_site();
+        assert!(!o.to_site(), "отправлять некому — клавиша не работает");
+        o.allow_site();
+        assert!(!o.to_site());
+        o.toggle_site();
+        assert!(o.to_site());
+        o.take_screen().unwrap();
+        o.toggle_site();
+        assert!(o.to_site(), "снимок уже сделан, передумать поздно");
+    }
+
     fn drag(o: &mut Overlay, a: [f32; 2], b: [f32; 2]) -> Rect {
         o.mouse = a;
         o.press();
