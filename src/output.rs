@@ -1,11 +1,14 @@
 //! Сохранение в PNG по папкам и копирование в буфер обмена.
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use std::{
     borrow::Cow,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
+
+/// Имя снимка — время, когда он сделан.
+const STAMP: &str = "%Y-%m-%d_%H-%M-%S";
 
 pub struct Outcome {
     pub file: Result<PathBuf, String>,
@@ -33,23 +36,24 @@ pub fn site_linked() -> bool {
     dirs::config_dir().is_some_and(|d| d.join("CyberSite").is_dir())
 }
 
-/// Последний снимок: в самой папке и в её `месяц\программа`. Имена — это время,
-/// поэтому последний по имени и есть самый новый. Копии для сайта не в счёт.
+/// Самый новый снимок: в папках месяцев и в корне, где лежат снимки прежних версий.
+/// Он уходит на сайт, поэтому чужие папки и файлы с другими именами не в счёт.
 pub fn latest(root: &Path) -> Option<PathBuf> {
-    fn collect(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-        for p in fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-            if p.is_dir() {
-                if depth > 0 && p.file_name().is_some_and(|n| n != SITE) {
-                    collect(&p, depth - 1, out);
-                }
-            } else if p.extension().is_some_and(|e| e == "png") {
-                out.push(p);
-            }
-        }
-    }
-    let mut shots = Vec::new();
-    collect(root, 2, &mut shots);
-    shots.into_iter().max_by(|a, b| a.file_name().cmp(&b.file_name()))
+    let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let month = |p: &PathBuf| {
+        let start = name(p).split(' ').next().unwrap_or_default().to_string();
+        p.is_dir() && NaiveDate::parse_from_str(&format!("{start}-01"), "%Y-%m-%d").is_ok()
+    };
+    let shot = |p: &PathBuf| {
+        let name = name(p);
+        let stamp = name.get(..19).unwrap_or_default();
+        p.is_file() && name.ends_with(".png") && NaiveDateTime::parse_from_str(stamp, STAMP).is_ok()
+    };
+    let programs = list(root).filter(month).flat_map(|m| list(&m)).filter(|p| p.is_dir());
+    let filed = programs.flat_map(|d| list(&d));
+    // Имена — это время, поэтому последнее по имени и есть самое новое.
+    list(root).chain(filed).filter(shot).max_by_key(name)
 }
 
 /// Кладёт копию снимка в папку сайта. Через временное имя: CyberSite не увидит недописанный файл.
@@ -92,7 +96,7 @@ pub fn deliver(rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: bool) -> Outco
 fn save(root: &Path, app: &str, at: DateTime<Local>, rgba: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
     let dir = root.join(shelf(at, app));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = at.format("%Y-%m-%d_%H-%M-%S").to_string();
+    let stamp = at.format(STAMP).to_string();
     // create_new: существующий файл никогда не перезаписывается.
     for n in 0..1000 {
         let name = if n == 0 { format!("{stamp}.png") } else { format!("{stamp}_{n}.png") };
@@ -140,6 +144,10 @@ mod tests {
         let first = save(&dir, "Блокнот", at(2), &[1, 2, 3, 255], 1, 1).unwrap(); // папка раньше по алфавиту
         fs::write(dir.join("2026-02-01_00-00-00.png"), "до раскладки по папкам").unwrap();
         fs::write(dir.join("я не снимок.txt"), "").unwrap();
+        // Чужие картинки, которые по имени «новее» снимка: на сайт они попасть не должны.
+        fs::write(dir.join("ярлык.png"), "").unwrap();
+        fs::create_dir_all(dir.join("Личное")).unwrap();
+        fs::write(dir.join("Личное").join("9999-01-01_00-00-00.png"), "").unwrap();
         assert_eq!(latest(&dir), Some(first.clone()));
         let to = share(&first, &site).unwrap();
         assert_eq!(to, site.join(first.file_name().unwrap()));
