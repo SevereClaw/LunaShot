@@ -55,4 +55,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" lunashot.exe --verify-tag --title "Lunashot $GITHUB_REF_NAME" --generate-notes
+        # Релиз уже есть, если его создали на сайте; при отправке одного тега создаём сами.
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Lunashot $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" lunashot.exe --clobber

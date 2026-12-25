@@ -28,9 +28,12 @@
 На Windows: `cargo build --release`.
 На Linux: `cargo build --release --target x86_64-pc-windows-gnu` (нужен `mingw-w64`).
 
-Каждый пуш в `main` собирается на GitHub. Чтобы выпустить новую версию, поднимите `version` в `Cargo.toml`,
-закоммитьте вместе с `Cargo.lock` и отправьте тег: `git tag v0.2.0`, затем `git push origin v0.2.0`.
-Файл появится на странице загрузки сам.
+Каждый пуш в `main` собирается на GitHub. Чтобы выпустить новую версию:
+
+1. Поднимите `version` в `Cargo.toml`, соберите проект (обновится `Cargo.lock`) и отправьте оба файла в `main`.
+2. Создайте [новый релиз](https://github.com/SevereClaw/LunaShot/releases/new) с тегом вида `v0.2.0`.
+
+Через несколько минут `lunashot.exe` прикрепится к релизу сам.
 
 ## Где что менять
 
