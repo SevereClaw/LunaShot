@@ -590,7 +590,7 @@ impl App {
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
         let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
-        // Если сама S делает снимок, до оверлея она не дойдёт: не обещаем её в подсказке.
+        // Клавишу S саму по себе могли назначить для снимка: тогда до оверлея она не дойдёт.
         let taken = self.active == Some(HotKey::new(None, Code::KeyS));
         if output::site_linked() && !taken {
             overlay.allow_site();

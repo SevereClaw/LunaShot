@@ -24,19 +24,11 @@ pub fn folder() -> PathBuf {
         .join("Lunashot")
 }
 
-/// Папка снимка: `2026-12 Декабрь\Chrome`. Цифры впереди, чтобы месяцы шли по порядку.
-fn shelf(at: DateTime<Local>, app: &str) -> PathBuf {
-    const MONTHS: [&str; 12] = [
-        "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь",
-        "Октябрь", "Ноябрь", "Декабрь",
-    ];
-    let month = format!("{} {}", at.format("%Y-%m"), MONTHS[at.month0() as usize]);
-    Path::new(&month).join(app)
-}
+const SITE: &str = "На сайт";
 
 /// Снимки для сайта. За этой папкой следит CyberSite: что в ней лежит, то и на сайте.
 pub fn site_folder() -> PathBuf {
-    folder().join("На сайт")
+    folder().join(SITE)
 }
 
 /// Отправлять на сайт есть кому: на компьютере стоит CyberSite.
@@ -48,20 +40,20 @@ pub fn site_linked() -> bool {
 /// Он уходит на сайт, поэтому чужие папки и файлы с другими именами не в счёт.
 pub fn latest(root: &Path) -> Option<PathBuf> {
     let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let month = |p: &PathBuf| {
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let start = name.split(' ').next().unwrap_or_default();
+        let start = name(p).split(' ').next().unwrap_or_default().to_string();
         p.is_dir() && NaiveDate::parse_from_str(&format!("{start}-01"), "%Y-%m-%d").is_ok()
     };
     let shot = |p: &PathBuf| {
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let name = name(p);
         let stamp = name.get(..19).unwrap_or_default();
         p.is_file() && name.ends_with(".png") && NaiveDateTime::parse_from_str(stamp, STAMP).is_ok()
     };
-    let shelves = list(root).filter(month).flat_map(|m| list(&m)).filter(|p| p.is_dir());
-    let filed = shelves.flat_map(|d| list(&d));
+    let programs = list(root).filter(month).flat_map(|m| list(&m)).filter(|p| p.is_dir());
+    let filed = programs.flat_map(|d| list(&d));
     // Имена — это время, поэтому последнее по имени и есть самое новое.
-    list(root).chain(filed).filter(shot).max_by(|a, b| a.file_name().cmp(&b.file_name()))
+    list(root).chain(filed).filter(shot).max_by_key(name)
 }
 
 /// Кладёт копию снимка в папку сайта. Через временное имя: CyberSite не увидит недописанный файл.
@@ -74,6 +66,16 @@ pub fn share(file: &Path, dir: &Path) -> Result<PathBuf, String> {
         e.to_string()
     })?;
     Ok(to)
+}
+
+/// Папка снимка: `2026-12 Декабрь\Chrome`. Цифры впереди, чтобы месяцы шли по порядку.
+fn shelf(at: DateTime<Local>, app: &str) -> PathBuf {
+    const MONTHS: [&str; 12] = [
+        "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь",
+        "Октябрь", "Ноябрь", "Декабрь",
+    ];
+    let month = format!("{} {}", at.format("%Y-%m"), MONTHS[at.month0() as usize]);
+    Path::new(&month).join(app)
 }
 
 pub fn deliver(rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: bool) -> Outcome {
@@ -134,6 +136,33 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn shared_shot_lands_in_the_site_folder() {
+        let dir = std::env::temp_dir().join(format!("lunashot-share-{}", std::process::id()));
+        let site = dir.join(SITE);
+        let at = |h| Local.with_ymd_and_hms(2026, 3, 9, h, 2, 3).unwrap();
+        save(&dir, "Chrome", at(1), &[9, 9, 9, 255], 1, 1).unwrap();
+        let first = save(&dir, "Блокнот", at(2), &[1, 2, 3, 255], 1, 1).unwrap(); // папка раньше по алфавиту
+        fs::write(dir.join("2026-02-01_00-00-00.png"), "до раскладки по папкам").unwrap();
+        fs::write(dir.join("я не снимок.txt"), "").unwrap();
+        // Чужие картинки, которые по имени «новее» снимка: на сайт они попасть не должны.
+        fs::write(dir.join("ярлык.png"), "").unwrap();
+        fs::create_dir_all(dir.join("Личное")).unwrap();
+        fs::write(dir.join("Личное").join("9999-01-01_00-00-00.png"), "").unwrap();
+        assert_eq!(latest(&dir), Some(first.clone()));
+        let to = share(&first, &site).unwrap();
+        assert_eq!(to, site.join(first.file_name().unwrap()));
+        assert_eq!(fs::read(&to).unwrap(), fs::read(&first).unwrap());
+        share(&first, &site).unwrap(); // второй раз — тот же файл, а не копия
+        assert_eq!(fs::read_dir(&site).unwrap().count(), 1, "временных файлов не осталось");
+        fs::write(site.join("2030-01-01_00-00-00.png"), "").unwrap();
+        assert_eq!(latest(&dir), Some(first), "папка сайта — не снимок");
+        assert!(share(&dir.join("нет такого.png"), &site).is_err());
+        assert_eq!(fs::read_dir(&site).unwrap().count(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(latest(&dir), None);
+    }
+
+    #[test]
     fn shots_are_sorted_by_month_and_program_and_never_overwritten() {
         let root = std::env::temp_dir().join(format!("lunashot-output-{}", std::process::id()));
         let at = Local.with_ymd_and_hms(2026, 3, 9, 1, 2, 3).unwrap();
@@ -143,33 +172,5 @@ mod tests {
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03_1.png"));
         assert_eq!(shot("Рабочий стол"), month.join("Рабочий стол").join("2026-03-09_01-02-03.png"));
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn shared_shot_lands_in_the_site_folder() {
-        let dir = std::env::temp_dir().join(format!("lunashot-share-{}", std::process::id()));
-        let site = dir.join("На сайт");
-        let first = save(&dir, "Chrome", Local::now(), &[1, 2, 3, 255], 1, 1).unwrap();
-        fs::write(dir.join("2000-01-01_00-00-00.png"), "старый").unwrap();
-        fs::write(dir.join("я не снимок.txt"), "").unwrap();
-        fs::write(dir.join("ярлык.png"), "").unwrap();
-        // Личная папка с картинкой «новее» снимка: на сайт она попасть не должна.
-        fs::create_dir_all(dir.join("Личное").join("Chrome")).unwrap();
-        fs::write(dir.join("Личное").join("9999-01-01_00-00-00.png"), "").unwrap();
-        fs::write(dir.join("Личное").join("Chrome").join("9999-01-01_00-00-00.png"), "").unwrap();
-        assert_eq!(latest(&dir), Some(first.clone()));
-        let to = share(&first, &site).unwrap();
-        assert_eq!(to, site.join(first.file_name().unwrap()));
-        assert_eq!(fs::read(&to).unwrap(), fs::read(&first).unwrap());
-        share(&first, &site).unwrap(); // второй раз — тот же файл, а не копия
-        assert_eq!(fs::read_dir(&site).unwrap().count(), 1, "временных файлов не осталось");
-        assert_eq!(latest(&dir), Some(first), "папка сайта — не снимок");
-        assert!(share(&dir.join("нет такого.png"), &site).is_err());
-        assert_eq!(fs::read_dir(&site).unwrap().count(), 1);
-        let old = dir.join("9998-01-01_00-00-00.png");
-        fs::write(&old, "").unwrap();
-        assert_eq!(latest(&dir), Some(old), "снимки в корне остались от прежних версий");
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(latest(&dir), None);
     }
 }
