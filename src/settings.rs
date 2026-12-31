@@ -54,6 +54,8 @@ pub struct Settings {
     pub style: Style,
     pub hotkey: HotKey,
     pub auto_update: bool,
+    /// Запуск вместе с Windows. В файл не пишется: хранит его реестр.
+    pub autostart: bool,
 }
 
 impl Default for Settings {
@@ -62,6 +64,7 @@ impl Default for Settings {
             style: Style::default(),
             hotkey: HotKey::new(None, Code::PrintScreen),
             auto_update: true,
+            autostart: false,
         }
     }
 }
@@ -203,6 +206,7 @@ mod tests {
             },
             hotkey: HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit4),
             auto_update: false,
+            autostart: false,
         };
         let dir = std::env::temp_dir().join(format!("lunashot-settings-{}", std::process::id()));
         let file = dir.join("settings.txt");

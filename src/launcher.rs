@@ -53,6 +53,7 @@ enum Item {
     Elsewhere,
     Reset,
     Hotkey,
+    AutoStart,
     AutoUpdate,
     Update,
     Shoot,
@@ -60,10 +61,10 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 17] = [
+const ITEMS: [Item; 18] = [
     Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
     Reset,
-    Hotkey, AutoUpdate, Update, Shoot, Shots,
+    Hotkey, AutoStart, AutoUpdate, Update, Shoot, Shots,
 ];
 
 /// Что должна сделать программа в ответ на действие в окне.
@@ -139,11 +140,12 @@ impl Item {
             Hint => row(9.0),
             Elsewhere => row(10.0),
             Reset => row(11.0),
-            Hotkey => [592.0, 366.0, 488.0, 56.0],
-            AutoUpdate => [592.0, 440.0, 488.0, 40.0],
-            Update => [872.0, 488.0, 208.0, 40.0],
-            Shoot => [592.0, 544.0, 316.0, 66.0],
-            Shots => [924.0, 544.0, 156.0, 66.0],
+            Hotkey => [592.0, 352.0, 488.0, 52.0],
+            AutoStart => [592.0, 414.0, 488.0, 36.0],
+            AutoUpdate => [592.0, 456.0, 488.0, 36.0],
+            Update => [872.0, 498.0, 208.0, 36.0],
+            Shoot => [592.0, 548.0, 316.0, 64.0],
+            Shots => [924.0, 548.0, 156.0, 64.0],
         }
     }
 
@@ -166,6 +168,7 @@ impl Item {
             Bubbles => &mut s.style.bubbles,
             Hint => &mut s.style.hint,
             Elsewhere => &mut s.style.elsewhere,
+            AutoStart => &mut s.autostart,
             AutoUpdate => &mut s.auto_update,
             _ => return None,
         })
@@ -186,6 +189,7 @@ impl Item {
             Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
             Hotkey => "КЛАВИША СНИМКА",
+            AutoStart => "ЗАПУСК ВМЕСТЕ С ПК",
             AutoUpdate => "АВТООБНОВЛЕНИЕ",
             Update => "",
             Shoot => "СДЕЛАТЬ СНИМОК",
@@ -724,9 +728,11 @@ mod tests {
         assert_eq!(l.key(KeyCode::ArrowLeft, true, &mut s), Some(Action::Save));
         assert!((s.style.speed - 2.45).abs() < 1e-4);
 
+        assert_eq!(click(&mut l, &mut s, AutoStart), Some(Action::Save));
+        assert!(s.autostart);
         s.auto_update = false;
         click(&mut l, &mut s, Reset);
-        assert_eq!(s, Settings { auto_update: false, ..Settings::default() });
+        assert_eq!(s, Settings { auto_update: false, autostart: true, ..Settings::default() });
     }
 
     #[test]

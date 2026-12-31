@@ -2,9 +2,11 @@
 //! Lunashot: скриншотер, живущий в трее.
 
 mod apps;
+mod autostart;
 mod capture;
 mod gallery;
 mod gfx;
+mod hook;
 mod launcher;
 mod output;
 mod preview;
@@ -277,6 +279,14 @@ impl App {
                 let _ = p.send_event(Event::Shoot);
             }
         }));
+        let p = self.proxy.clone();
+        hook::start(move || {
+            let _ = p.send_event(Event::Shoot);
+        });
+        self.settings.autostart = autostart::enabled();
+        if self.settings.autostart {
+            let _ = autostart::set(true, &self.exe); // программу могли перенести в другую папку
+        }
 
         let shoot = MenuItem::new("Сделать снимок", true, None);
         let launcher = MenuItem::new("Открыть лаунчер", true, None);
@@ -362,7 +372,14 @@ impl App {
         self.free_hotkey();
         let Some(manager) = &self.hotkeys else { return };
         let spare = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::F12);
-        self.active = [self.settings.hotkey, spare].into_iter().find(|k| manager.register(*k).is_ok());
+        let wanted = self.settings.hotkey;
+        // Занимаем обоими способами: каждый работает там, где не справляется другой.
+        let registered = manager.register(wanted).is_ok();
+        self.active = if hook::arm(&wanted) || registered {
+            Some(wanted)
+        } else {
+            manager.register(spare).is_ok().then_some(spare)
+        };
         let name = self.active.map_or("клик по значку".into(), |k| hotkey_name(&k));
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(format!("Lunashot — {name}")));
@@ -374,6 +391,7 @@ impl App {
     }
 
     fn free_hotkey(&mut self) {
+        hook::disarm();
         if let (Some(manager), Some(key)) = (&self.hotkeys, self.active.take()) {
             let _ = manager.unregister(key);
         }
@@ -386,7 +404,7 @@ impl App {
         if self.active == Some(key) {
             if let Some(panel) = self.panel.as_mut().filter(|_| is_typing_key(&key)) {
                 let name = hotkey_name(&key);
-                panel.ui.note = Some(format!("{name} теперь делает снимок и не работает в других программах"));
+                panel.ui.note = Some(format!("{name} делает снимок в любой программе, печатать ею больше нельзя"));
             }
             return self.save();
         }
@@ -405,6 +423,20 @@ impl App {
         }
     }
 
+    /// Приводит автозапуск к тому, что выбрано в лаунчере.
+    fn apply_autostart(&mut self) {
+        let on = self.settings.autostart;
+        if autostart::enabled() == on {
+            return;
+        }
+        if let Err(e) = autostart::set(on, &self.exe) {
+            self.settings.autostart = autostart::enabled();
+            if let Some(panel) = &mut self.panel {
+                panel.ui.note = Some(format!("Автозапуск не изменился: {e}"));
+            }
+        }
+    }
+
     fn open_panel(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         if self.session.is_some() {
             return Ok(()); // идёт снимок
@@ -418,6 +450,7 @@ impl App {
             return Ok(());
         }
         let Some(gl) = &mut self.gl else { return Ok(()) };
+        self.settings.autostart = autostart::enabled();
         let shot = capture::grab_monitor_under_cursor()?;
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
         self.panel = Some(gl.create_panel(el, &shot, &self.settings)?);
@@ -526,12 +559,15 @@ impl App {
         };
         panel.window.request_redraw();
         if back {
-            self.refresh_gallery(); // пока нас не было, папку могли поменять
+            // Пока нас не было, папку и автозапуск могли поменять.
+            self.refresh_gallery();
+            self.settings.autostart = autostart::enabled();
         }
         match action {
             None => {}
             Some(Action::Save) => {
                 self.save();
+                self.apply_autostart();
                 if self.settings.auto_update && self.update == update::State::Idle {
                     self.check_update(true);
                 }
