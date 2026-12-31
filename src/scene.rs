@@ -18,6 +18,8 @@ const HOLD: f32 = 2.0; // когда начинать возврат
 const LEAVE: f32 = 0.5; // длительность возврата
 const RESULT_LIMIT: f32 = 15.0; // дольше сохранение не ждём
 const CLICK_SLOP: f32 = 5.0;
+const DATE: f32 = 0.66; // размер плашки с датой
+const ASIDE: f32 = 0.3; // за сколько она уходит из-под курсора
 const UNLOCK: f32 = 12.0; // на сколько повести мышь, чтобы отпустить окно, выбранное клавишей
 
 pub fn clamp01(x: f32) -> f32 {
@@ -109,6 +111,8 @@ pub struct Overlay {
     /// Снято окно целиком: имя его программы.
     pub picked: Option<String>,
     hud: f32,
+    /// Насколько плашка с датой ушла за край, для каждого монитора: 0 — на месте, 1 — не видна.
+    aside: Vec<f32>,
     phase: Phase,
     hint: String,
     /// Отправить снимок на сайт. `None` — отправлять некому, и клавиши нет.
@@ -120,6 +124,7 @@ impl Overlay {
     pub fn new(screens: Vec<Rect>, mouse: [f32; 2], hint: String, style: Style) -> Self {
         assert!(!screens.is_empty());
         Overlay {
+            aside: vec![0.0; screens.len()],
             screens,
             now: 0.0,
             mouse,
@@ -295,6 +300,17 @@ impl Overlay {
         (main, s.iter().filter(|r| shared(r) > 0).count() == 1)
     }
 
+    /// Плашка с датой уступает место курсору и возвращается, когда он ушёл.
+    fn dodge(&mut self, dt: f32) {
+        for (m, k) in self.screens.iter().zip(&mut self.aside) {
+            // Место считается неподвижным: иначе уехавшая плашка тут же возвращалась бы.
+            let u = m.h as f32 / 1080.0 * DATE;
+            let (w, h) = ((520.0 * u) as u32, (180.0 * u) as u32);
+            let over = Rect { x: m.x + m.w.saturating_sub(w), y: m.y, w, h }.has(self.mouse);
+            *k = clamp01(*k + if over { dt } else { -dt } / ASIDE);
+        }
+    }
+
     /// Рамка догоняет окно, а на первом сжимается вокруг него.
     fn chase(&mut self, dt: f32) {
         self.locked = self.locked.filter(|_| self.held().is_some()); // вернувшаяся мышь выбор не вернёт
@@ -350,6 +366,7 @@ impl Overlay {
         self.chase(dt);
         let target = if self.pulling().is_some() { 0.0 } else { 1.0 };
         self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
+        self.dodge(dt);
         let mut alive = true;
         for m in &self.screens {
             g.view(area(*m), [m.w as f32, m.h as f32], [m.x as f32, m.y as f32]);
@@ -384,7 +401,8 @@ impl Overlay {
         g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, sel, ripple: [0.0; 3] });
         // Надписи — под рамкой: подпись окна должна читаться всегда.
         if hud > 0.01 {
-            self.draw_hud(g, w, h, hud);
+            let i = self.screens.iter().position(|s| s == m).unwrap_or(0);
+            self.draw_hud(g, w, h, hud, self.aside[i]);
         }
 
         if rect.is_some() {
@@ -467,14 +485,15 @@ impl Overlay {
         g.text(xf, 66.0, -17.0 + px / 3.0, Face::Semi, px, &hint, fade(NAVY, a));
     }
 
-    fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32) {
+    fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32, aside: f32) {
         let u = h / 1080.0;
         if self.shows_hint() {
             self.draw_hint(g, w, h, hud);
         }
 
         // Дата и настоящая фаза луны справа сверху.
-        let k = out_back(span(self.now, 0.22, 0.38)) * hud;
+        let k = out_back(span(self.now, 0.22, 0.38)) * hud * (1.0 - in_out(aside));
+        let u = u * DATE;
         let a = clamp01(k * 1.2);
         let today = Local::now();
         let day = today.day().to_string();
@@ -1032,6 +1051,24 @@ mod tests {
         o.take_screen();
         o.now += CANCEL;
         assert_eq!((stage(&o), o.only()), (ONE, None));
+    }
+
+    #[test]
+    fn date_hides_only_under_the_cursor() {
+        let mut o = pair();
+        let m = o.screens[0];
+        o.mouse = [(m.x + m.w) as f32 - 20.0, m.y as f32 + 20.0];
+        for _ in 0..60 {
+            o.dodge(0.016);
+        }
+        assert_eq!(o.aside, [1.0, 0.0], "на соседнем мониторе остаётся");
+        o.mouse = [m.x as f32 + 20.0, m.y as f32 + 300.0];
+        o.dodge(0.016);
+        assert!(o.aside[0] > 0.9 && o.aside[0] < 1.0, "возвращается плавно");
+        for _ in 0..60 {
+            o.dodge(0.016);
+        }
+        assert_eq!(o.aside, [0.0, 0.0]);
     }
 
     #[test]

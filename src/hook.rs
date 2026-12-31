@@ -23,12 +23,15 @@ use windows_sys::Win32::{
 
 /// Код клавиши, которую ждём; 0 — никакую.
 static KEY: AtomicU32 = AtomicU32::new(0);
+/// Не пускать клавишу Win: «Пуск» открылся бы поверх выбора области.
+static NO_WIN: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Повторы при удержании идут чаще. Пауза дольше — отпускание прошло мимо нас.
 const REPEAT_GAP: u32 = 1100;
 
 struct State {
     press: Press,
+    wins: [Press; 2],
     shoot: Box<dyn Fn()>,
 }
 
@@ -40,7 +43,7 @@ thread_local! {
 pub fn start(shoot: impl Fn() + Send + 'static) {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || unsafe {
-        STATE.set(Some(State { press: Press::default(), shoot: Box::new(shoot) }));
+        STATE.set(Some(State { press: Press::default(), wins: Default::default(), shoot: Box::new(shoot) }));
         // Если ответ запаздывает (игра заняла весь процессор), Windows отключает перехват.
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(std::ptr::null()), 0);
@@ -63,12 +66,19 @@ pub fn disarm() {
     KEY.store(0, Relaxed);
 }
 
+pub fn block_win(on: bool) {
+    NO_WIN.store(on, Relaxed);
+}
+
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lparam as *const KBDLLHOOKSTRUCT);
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let verdict = STATE.with_borrow_mut(|s| {
             let s = s.as_mut()?;
+            if let Some(i) = [VK_LWIN, VK_RWIN].iter().position(|w| *w as u32 == k.vkCode) {
+                return Some(s.wins[i].win(NO_WIN.load(Relaxed), k.vkCode, down, k.time));
+            }
             let v = s.press.step(KEY.load(Relaxed), k.vkCode, down, k.time, no_modifiers);
             if v == Verdict::Shoot {
                 (s.shoot)();
@@ -119,6 +129,15 @@ impl Press {
             return Verdict::Shoot;
         }
         Verdict::Pass
+    }
+
+    /// Проглоченное нажатие Win глотается до отпускания, даже если снимок уже закончен,
+    /// а отпускание нажатой раньше проходит: иначе Windows считала бы её зажатой.
+    fn win(&mut self, block: bool, vk: u32, down: bool, time: u32) -> Verdict {
+        match self.step(if block { vk } else { 0 }, vk, down, time, || true) {
+            Verdict::Shoot => Verdict::Swallow,
+            v => v,
+        }
     }
 }
 
@@ -207,6 +226,18 @@ mod tests {
         assert_eq!(p.step(A, A, false, 10, || true), Pass);
         assert_eq!(p.step(0, A, true, 20, || true), Pass);
         assert_eq!(p.step(0, 0, false, 30, || true), Pass);
+    }
+
+    #[test]
+    fn win_is_blocked_only_during_a_shot() {
+        let win = VK_LWIN as u32;
+        let mut p = Press::default();
+        assert_eq!(p.win(false, win, true, 0), Pass);
+        assert_eq!(p.win(true, win, false, 10), Pass, "нажали до снимка");
+        assert_eq!(p.win(true, win, true, 20), Swallow);
+        assert_eq!(p.win(false, win, true, 300), Swallow, "снимок закончен, клавиша ещё зажата");
+        assert_eq!(p.win(false, win, false, 310), Swallow);
+        assert_eq!(p.win(false, win, true, 320), Pass);
     }
 
     #[test]

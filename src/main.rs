@@ -744,6 +744,7 @@ impl App {
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
+        hook::block_win(true);
         self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false });
         self.draw();
         if let Some(gl) = &self.gl {
@@ -768,6 +769,7 @@ impl App {
         if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
             // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
             s.clipped = true;
+            hook::block_win(false);
             let (x, y) = (m.x as i32, m.y as i32);
             unsafe {
                 let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
@@ -787,6 +789,7 @@ impl App {
             gl.window.set_visible(false);
             let screen = s.overlay.screen();
             self.session = None;
+            hook::block_win(false);
             if let Some(panel) = &mut self.panel {
                 // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
                 panel.ui.set_shot(screen, self.settings.style);
