@@ -26,7 +26,8 @@ pub struct Outcome {
     pub site: Option<Result<(), String>>,
 }
 
-pub fn folder() -> PathBuf {
+/// Папка снимков, пока не выбрана другая.
+pub fn default_folder() -> PathBuf {
     dirs::picture_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -36,8 +37,9 @@ pub fn folder() -> PathBuf {
 const SITE: &str = "На сайт";
 
 /// Снимки для сайта. За этой папкой следит CyberSite: что в ней лежит, то и на сайте.
+/// Поэтому она на своём месте, где бы ни хранились сами снимки.
 pub fn site_folder() -> PathBuf {
-    folder().join(SITE)
+    default_folder().join(SITE)
 }
 
 /// Отправлять на сайт есть кому: на компьютере стоит CyberSite.
@@ -174,9 +176,9 @@ pub fn trash(list: &[PathBuf], owner: HWND) -> usize {
     list.iter().filter(|p| !p.exists()).count()
 }
 
-pub fn deliver(rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: bool) -> Outcome {
+pub fn deliver(root: &Path, rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: bool) -> Outcome {
     let clipboard = copy_image(&rgba, w, h);
-    let file = save(&folder(), app, Local::now(), &rgba, w, h);
+    let file = save(root, app, Local::now(), &rgba, w, h);
     let site = file.as_ref().ok().filter(|_| to_site).map(|f| share(f, &site_folder()).map(|_| ()));
     Outcome { file, clipboard, site }
 }

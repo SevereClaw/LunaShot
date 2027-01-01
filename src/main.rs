@@ -4,6 +4,7 @@
 mod apps;
 mod autostart;
 mod capture;
+mod folder;
 mod gallery;
 mod gfx;
 mod hook;
@@ -97,6 +98,8 @@ enum Event {
     Idle,
     /// Миниатюра для страницы снимков прочитана.
     Thumb(PathBuf, Result<(Vec<u8>, u32, u32), String>),
+    /// Закрылось окно выбора папки; `None` — передумали.
+    Folder(Option<Result<PathBuf, String>>),
     Done(output::Outcome),
 }
 
@@ -155,6 +158,8 @@ struct App {
     panel: Option<Panel>,
     session: Option<Session>,
     countdown: Option<Countdown>,
+    /// Открыто окно выбора папки.
+    choosing: bool,
     /// Прошлая область на рабочем столе: x, y, ширина, высота.
     last: Option<(i32, i32, u32, u32)>,
     /// Громкость, которую человек уже слышал: новую надо показать.
@@ -461,6 +466,40 @@ impl App {
         }
     }
 
+    /// Окно выбора живёт в своём потоке: лаунчер и клавиша снимка при нём работают.
+    fn pick_folder(&mut self) {
+        let Some(panel) = self.panel.as_ref().filter(|_| !self.choosing) else { return };
+        self.choosing = true;
+        let (owner, now, p) = (hwnd(&panel.window) as isize, self.settings.folder(), self.proxy.clone());
+        thread::spawn(move || {
+            let _ = p.send_event(Event::Folder(folder::ask(owner, &now)));
+        });
+    }
+
+    fn set_folder(&mut self, picked: Option<Result<PathBuf, String>>) {
+        self.choosing = false;
+        let note = match picked {
+            None => return,
+            Some(Err(e)) => format!("Папка не подходит: {e}"),
+            Some(Ok(dir)) if dir == self.settings.folder() => return,
+            Some(Ok(dir)) => {
+                let cloud = folder::in_cloud(&dir);
+                self.settings.folder = Some(dir).filter(|d| *d != output::default_folder());
+                if cloud {
+                    "Эта папка в OneDrive: снимки будут уходить в облако".into()
+                } else {
+                    "Новые снимки пойдут сюда, прежние остались на месте".into()
+                }
+            }
+        };
+        if let Some(panel) = &mut self.panel {
+            panel.ui.note = Some(note);
+            panel.window.request_redraw();
+        }
+        self.save(); // после заметки: о неудаче сказать важнее
+        self.refresh_gallery();
+    }
+
     /// Приводит автозапуск к тому, что выбрано в лаунчере.
     fn apply_autostart(&mut self) {
         let on = self.settings.autostart;
@@ -628,6 +667,7 @@ impl App {
                     _ => self.check_update(self.settings.auto_update),
                 }
             }
+            Some(Action::PickFolder) => self.pick_folder(),
             Some(Action::Shoot) => {
                 // Окно должно исчезнуть с экрана до захвата, а место под ним — перерисоваться.
                 if let Some(panel) = &mut self.panel {
@@ -639,7 +679,7 @@ impl App {
             }
             Some(Action::OpenGallery) => {
                 self.join_worker(); // последний снимок может ещё записываться
-                let (shots, shared) = (output::shots(&output::folder()), output::shared(&output::site_folder()));
+                let (shots, shared) = (output::shots(&self.settings.folder()), output::shared(&output::site_folder()));
                 if let Some(panel) = &mut self.panel {
                     panel.ui.gallery = Some(Gallery::new(shots, shared, output::site_linked()));
                 }
@@ -675,7 +715,7 @@ impl App {
         let note = match &choice {
             Choice::Back => return,
             Choice::Open(file) => return open_in_explorer(file),
-            Choice::Folder => return open_folder(&output::folder()),
+            Choice::Folder => return open_folder(&self.settings.folder()),
             Choice::NoSite => "Чтобы отправлять снимки на сайт, установи CyberSite".into(),
             Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
             Choice::Copy(list) => match (output::copy_shots(list), list.len()) {
@@ -711,7 +751,7 @@ impl App {
     /// Перечитывает папку, если открыта страница снимков.
     fn refresh_gallery(&mut self) {
         if let Some(gallery) = self.panel.as_mut().and_then(|p| p.ui.gallery.as_mut()) {
-            gallery.refresh(output::shots(&output::folder()), output::shared(&output::site_folder()));
+            gallery.refresh(output::shots(&self.settings.folder()), output::shared(&output::site_folder()));
         }
     }
 
@@ -744,7 +784,7 @@ impl App {
     /// Новая версия уже на месте старой: переходим на неё, когда никому не помешаем.
     fn restart_if_idle(&mut self, el: &ActiveEventLoop) {
         let ready = matches!(self.update, update::State::Ready(_));
-        if ready && self.session.is_none() && self.countdown.is_none() && self.panel.is_none() {
+        if ready && self.session.is_none() && self.countdown.is_none() && self.panel.is_none() && !self.choosing {
             self.restart(el);
         }
     }
@@ -1001,9 +1041,10 @@ impl App {
         let app = app.unwrap_or_else(|| s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32));
         let to_site = s.overlay.to_site();
         let proxy = self.proxy.clone();
+        let root = self.settings.folder();
         self.join_worker();
         self.worker = Some(thread::spawn(move || {
-            let _ = proxy.send_event(Event::Done(output::deliver(rgba, rect.w, rect.h, &app, to_site)));
+            let _ = proxy.send_event(Event::Done(output::deliver(&root, rgba, rect.w, rect.h, &app, to_site)));
         }));
     }
 
@@ -1048,8 +1089,10 @@ fn place(window: &Window, shot: &Shot) {
 }
 
 fn open_folder(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
-    open_in_explorer(dir);
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => open_in_explorer(dir),
+        Err(e) => error(&format!("Папка {} недоступна: {e}", dir.display())), // например, диск отключён
+    }
 }
 
 /// Папку показывает «Проводник», картинку — программа для просмотра.
@@ -1151,12 +1194,12 @@ impl ApplicationHandler<Event> for App {
                     panel.window.request_redraw();
                 }
             }
-            Event::OpenFolder => open_folder(&output::folder()),
+            Event::OpenFolder => open_folder(&self.settings.folder()),
             Event::OpenSiteFolder => open_folder(&output::site_folder()),
             Event::ShareLatest => {
                 self.join_worker(); // последний снимок может ещё записываться
                 let site = output::site_folder();
-                let sent = output::latest(&output::folder())
+                let sent = output::latest(&self.settings.folder())
                     .ok_or("снимков ещё нет".to_string())
                     .and_then(|f| output::share(&f, &site));
                 match sent {
@@ -1165,6 +1208,7 @@ impl ApplicationHandler<Event> for App {
                     Err(e) => error(&format!("Снимок на сайт не отправлен: {e}")),
                 }
             }
+            Event::Folder(picked) => self.set_folder(picked),
             Event::Done(outcome) => {
                 let style = self.settings.style;
                 let good = outcome.file.is_ok() && outcome.clipboard.is_ok() && !matches!(outcome.site, Some(Err(_)));
@@ -1371,6 +1415,7 @@ fn main() {
         panel: None,
         session: None,
         countdown: None,
+        choosing: false,
         last: None,
         heard: 0.0,
         worker: None,

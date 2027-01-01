@@ -2,6 +2,7 @@
 //! Координаты условные (`SIZE`); окно растягивает их под свой размер.
 use crate::{
     capture::Rect,
+    folder,
     gallery::{Choice, Gallery},
     gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
     preview::Demo,
@@ -54,6 +55,7 @@ enum Item {
     Elsewhere,
     Reset,
     Hotkey,
+    Folder,
     AutoStart,
     AutoUpdate,
     Update,
@@ -62,10 +64,10 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 19] = [
+const ITEMS: [Item; 20] = [
     Hue, Saturation, Speed, Water, Spokes, Volume, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
     Reset,
-    Hotkey, AutoStart, AutoUpdate, Update, Shoot, Shots,
+    Hotkey, Folder, AutoStart, AutoUpdate, Update, Shoot, Shots,
 ];
 
 /// Что должна сделать программа в ответ на действие в окне.
@@ -77,6 +79,8 @@ pub enum Action {
     StopCapture,
     Bind(HotKey),
     Update,
+    /// Выбрать папку для снимков.
+    PickFolder,
     Shoot,
     OpenGallery,
     Gallery(Choice),
@@ -142,12 +146,13 @@ impl Item {
             Hint => row(10.0),
             Elsewhere => row(11.0),
             Reset => row(12.0),
-            Hotkey => [592.0, 352.0, 488.0, 52.0],
-            AutoStart => [592.0, 414.0, 488.0, 36.0],
-            AutoUpdate => [592.0, 456.0, 488.0, 36.0],
-            Update => [872.0, 498.0, 208.0, 36.0],
-            Shoot => [592.0, 548.0, 316.0, 64.0],
-            Shots => [924.0, 548.0, 156.0, 64.0],
+            Hotkey => [592.0, 346.0, 488.0, 46.0],
+            Folder => [592.0, 399.0, 488.0, 34.0],
+            AutoStart => [592.0, 440.0, 488.0, 34.0],
+            AutoUpdate => [592.0, 481.0, 488.0, 34.0],
+            Update => [872.0, 522.0, 208.0, 34.0],
+            Shoot => [592.0, 565.0, 316.0, 58.0],
+            Shots => [924.0, 565.0, 156.0, 58.0],
         }
     }
 
@@ -193,6 +198,7 @@ impl Item {
             Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
             Hotkey => "КЛАВИША СНИМКА",
+            Folder => "ПАПКА",
             AutoStart => "ЗАПУСК ВМЕСТЕ С ПК",
             AutoUpdate => "АВТООБНОВЛЕНИЕ",
             Update => "",
@@ -386,6 +392,7 @@ impl Launcher {
                 self.capture = Some(Capture { held: None });
                 Some(Action::StartCapture)
             }
+            Folder => Some(Action::PickFolder),
             Update => Some(Action::Update),
             Shoot => Some(Action::Shoot),
             Shots => Some(Action::OpenGallery),
@@ -501,6 +508,8 @@ impl Launcher {
         }
         let hint = self.note.as_deref().unwrap_or(if self.capture.is_some() {
             "Нажми клавишу или сочетание. Esc — оставить прежнее"
+        } else if self.focus == Folder && folder::in_cloud(&s.folder()) {
+            "Снимки уходят в OneDrive. Enter — другая папка"
         } else {
             "Стрелки и Enter — управление   /   Esc — закрыть"
         });
@@ -651,6 +660,21 @@ impl Launcher {
                 g.slab(id, x + w - tw - 64.0, y + 7.0, tw + 36.0, h - 14.0, 11.0, fade(AZURE, k));
                 g.text(id, x + w - tw - 40.0, base + 2.0, Face::Black, px, &text, WHITE);
             }
+            Folder => {
+                g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), ink);
+                let dir = s.folder();
+                let mut end = x + w - 20.0;
+                if folder::in_cloud(&dir) {
+                    let tw = g.text_width(Face::Black, 22.0, "ONEDRIVE");
+                    g.slab(id, end - tw - 24.0, y + 5.0, tw + 18.0, h - 10.0, 7.0, AZURE);
+                    g.text(id, end - tw - 10.0, base - 2.5, Face::Black, 22.0, "ONEDRIVE", WHITE);
+                    end -= tw + 40.0;
+                }
+                let from = x + 48.0 + g.text_width(Face::Black, 29.0, item.label());
+                let path = fit_end(g, &dir.to_string_lossy(), 24.0, end - from);
+                let at = end - g.text_width(Face::Semi, 24.0, &path);
+                g.text(id, at, base - 2.0, Face::Semi, 24.0, &path, if lit { NAVY } else { CYAN });
+            }
             Update => {
                 use update::State::*;
                 let (text, button) = match state {
@@ -687,6 +711,20 @@ pub fn fit(g: &Gfx, s: &str, px: f32, width: f32) -> String {
         out.pop();
     }
     out + "..."
+}
+
+/// То же, но обрезает начало: у пути важнее конец.
+fn fit_end(g: &Gfx, s: &str, px: f32, width: f32) -> String {
+    let wide = |s: &str| g.text_width(Face::Semi, px, s) > width;
+    if !wide(s) {
+        return s.into();
+    }
+    let cut = |whole: bool| {
+        let starts = s.char_indices().filter(|(_, c)| !whole || *c == '\\');
+        starts.map(|(i, _)| format!("...{}", &s[i..])).find(|t| !wide(t))
+    };
+    // По границе папки, а если и последняя не влезла — как получится.
+    cut(true).or_else(|| cut(false)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -732,6 +770,7 @@ mod tests {
         assert_eq!(l.key(KeyCode::ArrowLeft, true, &mut s), Some(Action::Save));
         assert!((s.style.speed - 2.45).abs() < 1e-4);
 
+        assert_eq!(click(&mut l, &mut s, Folder), Some(Action::PickFolder));
         assert_eq!(click(&mut l, &mut s, AutoStart), Some(Action::Save));
         assert!(s.autostart);
         s.auto_update = false;
