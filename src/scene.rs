@@ -14,6 +14,7 @@ pub const CYAN: Color = [0.55, 0.94, 1.0, 1.0];
 pub const RED: Color = [0.93, 0.07, 0.25, 1.0];
 
 const OPEN: f32 = 0.42; // шторка при открытии
+const GRIP: f32 = OPEN + 0.15; // когда рамка берётся за окно: шторка прошла, вода видна
 const CANCEL: f32 = 0.22;
 const BURST: f32 = 0.13; // трещины -> осколки
 const HOLD: f32 = 2.0; // когда начинать возврат
@@ -528,17 +529,19 @@ impl Overlay {
         }
     }
 
-    /// Рамка догоняет окно, а на первом сжимается вокруг него.
+    /// Рамка догоняет окно, а на первом раскрывается от курсора: внутри неё воды нет,
+    /// и развёрнутое окно иначе смыло бы её со всего экрана разом.
     fn chase(&mut self, dt: f32) {
         self.locked = self.locked.filter(|_| self.held().is_some()); // вернувшаяся мышь выбор не вернёт
         let free = matches!(self.phase, Phase::Select) && self.pulling().is_none() && self.tool.is_none()
-            && self.frame.is_none() && self.now > OPEN * 0.6;
+            && self.frame.is_none() && self.now > GRIP;
         let goal = self.aim().filter(|_| free).map(|i| {
             let r = self.panes[i].rect;
             [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
         });
         self.grip = goal.map(|to| {
-            let from = self.grip.unwrap_or([to[0] - 90.0, to[1] - 90.0, to[2] + 90.0, to[3] + 90.0]);
+            let [x, y] = [0, 1].map(|i| self.mouse[i].clamp(to[i], to[i + 2]));
+            let from = self.grip.unwrap_or([x, y, x, y]);
             let k = 1.0 - (-dt * 16.0).exp();
             // Последний пиксель — сразу, чтобы рамка встала ровно по краю.
             std::array::from_fn(|i| if (to[i] - from[i]).abs() < 1.0 { to[i] } else { mix(from[i], to[i], k) })
@@ -1360,7 +1363,13 @@ mod tests {
         o.mouse = [200.0, 200.0];
         o.chase(0.016);
         assert_eq!(o.grip, None, "экран ещё открывается");
+        o.now = OPEN;
+        o.chase(0.016);
+        assert_eq!(o.grip, None, "шторка проходит до конца");
         o.now = 1.0;
+        o.chase(0.016);
+        let [x0, y0, x1, y1] = o.grip.unwrap();
+        assert!(x0 > 150.0 && y0 > 150.0 && x1 < 500.0 && y1 < 500.0, "раскрывается от курсора");
         for _ in 0..120 {
             o.chase(0.016);
         }
