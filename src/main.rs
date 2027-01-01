@@ -56,9 +56,9 @@ use windows_sys::Win32::{
     Graphics::Gdi::{CreatePolygonRgn, CreateRectRgn, SetWindowRgn, WINDING},
     Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
-    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_SHIFT},
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_R, VK_RBUTTON, VK_RETURN, VK_SPACE, VK_SHIFT},
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetCursorPos, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
+        AllowSetForegroundWindow, GetForegroundWindow, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, MessageBoxW, SetCursorPos, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
         MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW,
     },
@@ -131,6 +131,10 @@ struct Session {
     last: Option<Instant>,
     /// Окно уже обрезано до одного монитора.
     clipped: bool,
+    /// После этого клавиатуру уже вернули прежней программе.
+    returned: bool,
+    /// Окно, в котором с тех пор работают.
+    user: Option<HWND>,
     /// Закрыт клавишей Esc или правой кнопкой.
     dismissed: bool,
     ctrl: bool,
@@ -162,6 +166,8 @@ struct App {
     countdown: Option<Countdown>,
     /// Открыто окно выбора папки.
     choosing: bool,
+    /// Пока играл итог, человек ушёл в другую программу: лаунчер вернётся, не отбирая у неё клавиатуру.
+    away: bool,
     /// Прошлая область на рабочем столе: x, y, ширина, высота.
     last: Option<(i32, i32, u32, u32)>,
     /// Громкость, которую человек уже слышал: новую надо показать.
@@ -208,6 +214,32 @@ fn no_transitions(window: &Window) {
     let v: i32 = 1;
     let key = DWMWA_TRANSITIONS_FORCEDISABLED as u32;
     unsafe { DwmSetWindowAttribute(hwnd(window), key, &v as *const i32 as _, 4) };
+}
+
+/// Щелчок по такому окну не отбирает клавиатуру у программы, где сейчас работают.
+fn set_shy(window: &Window, on: bool) {
+    let window = hwnd(window);
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        let shy = WS_EX_NOACTIVATE as isize;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, if on { style | shy } else { style & !shy });
+    }
+}
+
+/// Показывает и прячет лаунчер на время снимка. Мимо winit: он при показе всегда забирает клавиатуру.
+fn show(window: &Window, on: bool) {
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+    let flags = flags | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    unsafe { SetWindowPos(hwnd(window), std::ptr::null_mut(), 0, 0, 0, 0, flags) };
+}
+
+/// Ставит окно сразу под другим. Под окном «поверх всех» оно само стало бы таким, поэтому туда не ставим.
+fn put_behind(window: &Window, front: HWND) {
+    unsafe {
+        if !front.is_null() && GetWindowLongPtrW(front, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0 {
+            SetWindowPos(hwnd(window), front, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
 }
 
 /// Esc или кнопка мыши ещё зажаты.
@@ -531,6 +563,10 @@ impl App {
     }
 
     fn open_panel(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        if self.cut_short() {
+            self.restore_panel();
+            unsafe { DwmFlush() }; // лаунчер показывает снимок экрана: итога на нём быть не должно
+        }
         if self.session.is_some() {
             return Ok(()); // идёт снимок
         }
@@ -578,11 +614,17 @@ impl App {
         }
         let Some(panel) = self.panel.as_mut().filter(|p| p.hidden) else { return };
         panel.hidden = false;
-        panel.window.set_visible(true);
+        let away = std::mem::take(&mut self.away);
+        if away {
+            put_behind(&panel.window, unsafe { GetForegroundWindow() });
+        }
+        show(&panel.window, true);
         self.draw_panel();
         if let Some(panel) = &self.panel {
             cloak(&panel.window, false);
-            panel.window.focus_window();
+            if !away {
+                panel.window.focus_window();
+            }
         }
     }
 
@@ -693,7 +735,7 @@ impl App {
                 // Окно должно исчезнуть с экрана до захвата, а место под ним — перерисоваться.
                 if let Some(panel) = &mut self.panel {
                     cloak(&panel.window, true);
-                    panel.window.set_visible(false);
+                    show(&panel.window, false);
                     panel.hidden = true;
                 }
                 self.shoot_soon();
@@ -847,6 +889,7 @@ impl App {
     }
 
     fn start_countdown(&mut self, seconds: u64) {
+        self.cut_short();
         let (Some(gl), None, None) = (&self.gl, &self.session, &self.countdown) else { return };
         let Some((_, m)) = capture::monitor_under_cursor() else { return };
         let u = (m.bottom - m.top) as f32 / 1080.0;
@@ -901,6 +944,10 @@ impl App {
     }
 
     fn shoot(&mut self) -> Result<(), String> {
+        if self.cut_short() {
+            self.shoot_soon();
+            return Ok(());
+        }
         if self.session.is_some() {
             return Ok(());
         }
@@ -958,12 +1005,13 @@ impl App {
         cloak(&gl.window, true);
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
+        set_shy(&gl.window, false);
         // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
         hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, patches: Vec::new() });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, patches: Vec::new() });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -996,35 +1044,71 @@ impl App {
                 let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
                 SetWindowRgn(hwnd(&gl.window), region, 1);
             }
+            set_shy(&gl.window, true);
+        }
+        // И клавиатурой тоже. Но не раньше, чем отпустят клавишу, которой снимали: её повторы достались бы
+        // программе. Если же её окно под анимацией, вслепую печатать незачем.
+        if s.clipped && !still_held() && ![VK_RETURN, VK_SPACE, VK_R].into_iter().any(pressed) {
+            let front = unsafe { GetForegroundWindow() };
+            if front != hwnd(&gl.window) {
+                s.user = Some(front).filter(|w| !w.is_null()).or(s.user);
+            } else if let Some(user) = s.user {
+                unsafe { SetForegroundWindow(user) }; // щёлкнули по итогу, чтобы убрать его
+            } else if !s.returned {
+                let hidden = s.overlay.only().is_some_and(|m| {
+                    s.windows.front_is_in(s.shot.x + m.x as i32, s.shot.y + m.y as i32, m.w, m.h)
+                });
+                if !hidden && !self.panel.as_ref().is_some_and(|p| p.hidden) {
+                    s.windows.give_back();
+                }
+            }
+            s.returned = true;
         }
         // Пока Esc или кнопка зажаты, оверлей держится прозрачной копией экрана:
         // иначе отпускание и повторы достались бы программе под ним.
         if alive || (s.dismissed && still_held()) {
             gl.window.request_redraw();
         } else {
-            cloak(&gl.window, true);
-            let ours = unsafe { GetForegroundWindow() } == hwnd(&gl.window);
-            if ours && !self.panel.as_ref().is_some_and(|p| p.hidden) {
-                s.windows.give_back();
-            }
-            gl.window.set_visible(false);
-            let screen = s.overlay.screen();
             let timer = s.timer;
-            self.session = None;
-            hook::block_win(false);
-            if let Some(panel) = &mut self.panel {
-                // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
-                panel.ui.set_shot(screen, self.settings.style);
-                panel.last = None;
-                panel.window.request_redraw();
-            } else {
-                gl.gfx.drop_shot();
-            }
+            self.finish();
             let _ = self.proxy.send_event(Event::Idle);
             if let Some(seconds) = timer {
                 self.start_countdown(seconds);
             }
         }
+    }
+
+    /// Убирает оверлей.
+    fn finish(&mut self) {
+        let (Some(gl), Some(s)) = (&mut self.gl, self.session.take()) else { return };
+        cloak(&gl.window, true);
+        let ours = unsafe { GetForegroundWindow() } == hwnd(&gl.window);
+        self.away = s.clipped && (!ours || s.user.is_some());
+        if let Some(user) = s.user.filter(|_| ours) {
+            unsafe { SetForegroundWindow(user) };
+        } else if ours && !self.panel.as_ref().is_some_and(|p| p.hidden) {
+            s.windows.give_back();
+        }
+        gl.window.set_visible(false);
+        hook::block_win(false);
+        if let Some(panel) = &mut self.panel {
+            // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
+            panel.ui.set_shot(s.overlay.screen(), self.settings.style);
+            panel.last = None;
+            panel.window.request_redraw();
+        } else {
+            gl.gfx.drop_shot();
+        }
+    }
+
+    /// Итог ещё играет на соседнем мониторе, а человек уже просит другое: итог уступает.
+    fn cut_short(&mut self) -> bool {
+        let playing = self.session.as_ref().is_some_and(|s| s.clipped);
+        if playing {
+            self.join_worker(); // чтобы сообщение о прошлом снимке не досталось новому
+            self.finish();
+        }
+        playing
     }
 
     /// Впечатывает готовые пометки в снимок.
@@ -1477,6 +1561,7 @@ fn main() {
         session: None,
         countdown: None,
         choosing: false,
+        away: false,
         last: None,
         heard: 0.0,
         worker: None,

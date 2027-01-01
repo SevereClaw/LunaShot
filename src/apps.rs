@@ -34,6 +34,13 @@ impl Windows {
         }
     }
 
+    /// Окно, где человек был до снимка, по большей части лежит в этой части рабочего стола.
+    pub fn front_is_in(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        let Some((_, r)) = self.list.iter().find(|(w, _)| *w == self.front) else { return false };
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        cx >= x && cy >= y && cx < x + w as i32 && cy < y + h as i32
+    }
+
     /// Возвращает человека туда, где он был до снимка. Вызывать, пока оверлей ещё активен:
     /// потом Windows не разрешит, а сама выберет случайное соседнее окно.
     pub fn give_back(&self) {
