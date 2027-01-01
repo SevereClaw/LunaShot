@@ -84,6 +84,8 @@ pub enum Fill {
     Shot = 2,
     Shard = 3,
     Thumb = 4,
+    /// Размытый снимок: уровень уменьшения — в красной составляющей.
+    Blur = 5,
 }
 
 pub struct ScreenPass {

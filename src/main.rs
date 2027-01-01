@@ -4,6 +4,7 @@
 mod apps;
 mod autostart;
 mod capture;
+mod editor;
 mod folder;
 mod gallery;
 mod gfx;
@@ -16,6 +17,7 @@ mod preview;
 mod scene;
 mod settings;
 mod sound;
+mod toolbar;
 mod update;
 mod wgc;
 
@@ -140,8 +142,10 @@ struct Session {
     ctrl: bool,
     /// После закрытия начать отсчёт на столько секунд.
     timer: Option<u64>,
-    /// Что было под каждой пометкой, от первой к последней.
-    patches: Vec<marks::Patch>,
+    /// Впечатанные пометки и что было под каждой, от первой к последней.
+    stamped: Vec<(marks::Mark, Option<marks::Patch>)>,
+    /// Что было на месте закрытого окна, пока его не пересняли.
+    under: Option<marks::Patch>,
 }
 
 /// Отсчёт до снимка. Плашка — окно оверлея, уменьшенное и без фокуса: открытые меню не закрываются.
@@ -170,6 +174,8 @@ struct App {
     away: bool,
     /// Прошлая область на рабочем столе: x, y, ширина, высота.
     last: Option<(i32, i32, u32, u32)>,
+    /// Цвет и толщина пометок, выбранные в прошлый раз.
+    pen: editor::Pen,
     /// Громкость, которую человек уже слышал: новую надо показать.
     heard: f32,
     worker: Option<JoinHandle<()>>,
@@ -970,7 +976,7 @@ impl App {
         if many {
             hint += "   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ";
         }
-        hint += "   /   SHIFT — ТОЧНО   /   1, 2, 3, 4 — ПОМЕТКИ";
+        hint += "   /   SHIFT — ТОЧНО   /   1–5 — ПОМЕТКИ";
         self.open(shot, windows, panes, hint);
         Ok(())
     }
@@ -993,6 +999,7 @@ impl App {
         if free(Code::KeyT) {
             hint += "   /   T — ТАЙМЕР";
         }
+        overlay.set_pen(self.pen);
         overlay.set_hint(hint + "   /   ESC — ОТМЕНА");
         overlay.attach(panes);
         overlay.precise = pressed(VK_SHIFT); // могли зажать до открытия
@@ -1011,7 +1018,7 @@ impl App {
             place(&gl.window, &shot);
         }
         hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, patches: Vec::new() });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -1111,28 +1118,24 @@ impl App {
         playing
     }
 
-    /// Впечатывает готовые пометки в снимок.
-    fn stamp(&mut self) {
-        let volume = self.settings.style.sound;
-        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
-        for mark in s.overlay.take_marks() {
-            if let Some(patch) = mark.stamp(&mut s.shot, gl.gfx.font(gfx::Face::Semi)) {
-                let r = patch.rect;
-                gl.gfx.patch_shot(&marks::copy(&s.shot, r), r.x, r.y, r.w, r.h);
-                s.patches.push(patch);
-                sound::play(Sound::Mark, volume);
+    /// Приводит пиксели снимка к списку пометок: лишние и изменённые снимает, недостающие впечатывает.
+    /// `true` — что-то впечатано.
+    fn stamp(&mut self, want: &[marks::Mark]) -> bool {
+        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return false };
+        let same = s.stamped.iter().zip(want).take_while(|((m, _), w)| m == *w).count();
+        for (_, patch) in s.stamped.drain(same..).rev() {
+            if let Some(patch) = patch {
+                restore(&patch, &mut s.shot, &mut gl.gfx);
             }
         }
-    }
-
-    /// Убирает последнюю пометку. `false` — убирать нечего.
-    fn unstamp(&mut self) -> bool {
-        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return false };
-        let Some(patch) = s.patches.pop() else { return false };
-        patch.restore(&mut s.shot);
-        let r = patch.rect;
-        gl.gfx.patch_shot(&patch.bgra, r.x, r.y, r.w, r.h);
-        true
+        for mark in &want[same..] {
+            let patch = mark.stamp(&mut s.shot, gl.gfx.font(gfx::Face::Semi));
+            if let Some(r) = patch.as_ref().map(|p| p.rect) {
+                gl.gfx.patch_shot(&marks::copy(&s.shot, r), r.x, r.y, r.w, r.h);
+            }
+            s.stamped.push((mark.clone(), patch));
+        }
+        want.len() > same
     }
 
     fn deliver(&mut self, rect: capture::Rect) {
@@ -1142,9 +1145,9 @@ impl App {
         }
         // Закрытое окно переснимается без того, что на нём лежит. С пометками — нет: пока их ставили,
         // в окне могло всё сдвинуться, и размытие оказалось бы не на том месте.
-        if let Some(id) = s.overlay.covered.filter(|_| s.patches.is_empty()) {
+        if let Some(id) = s.overlay.covered.filter(|_| s.stamped.is_empty()) {
             if let Some((picture, x, y)) = s.windows.shoot(id) {
-                s.patches.push(marks::Patch { rect, bgra: marks::copy(&s.shot, rect) });
+                s.under = Some(marks::Patch { rect, bgra: marks::copy(&s.shot, rect) });
                 s.shot.paste(&picture, (x - s.shot.x) as i64, (y - s.shot.y) as i64, rect);
                 gl.gfx.patch_shot(&marks::copy(&s.shot, rect), rect.x, rect.y, rect.w, rect.h);
             }
@@ -1181,6 +1184,13 @@ fn modifiers(m: ModifiersState) -> Modifiers {
 /// Удержание имеет смысл только для стрелок: крутить ползунок и ходить по списку.
 fn code_repeats(code: KeyCode) -> bool {
     matches!(code, KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight)
+}
+
+/// Возвращает прежние пиксели и снимку, и видеокарте.
+fn restore(patch: &marks::Patch, shot: &mut Shot, gfx: &mut gfx::Gfx) {
+    patch.restore(shot);
+    let r = patch.rect;
+    gfx.patch_shot(&patch.bgra, r.x, r.y, r.w, r.h);
 }
 
 fn arrow(key: PhysicalKey) -> Option<[i32; 2]> {
@@ -1411,7 +1421,11 @@ impl ApplicationHandler<Event> for App {
                 _ => {}
             },
             WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(_, y), .. } if y != 0.0 => {
-                s.overlay.jump(if y < 0.0 { 1 } else { -1 });
+                if s.overlay.editor.tool.is_some() {
+                    s.overlay.editor.resize(y.clamp(-3.0, 3.0));
+                } else {
+                    s.overlay.jump(if y < 0.0 { 1 } else { -1 });
+                }
             }
             // Пока печатают подпись, все клавиши — её, вместе с повторами при удержании.
             WindowEvent::KeyboardInput { event, .. }
@@ -1419,9 +1433,9 @@ impl ApplicationHandler<Event> for App {
             {
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) if !event.repeat => s.dismissed |= s.overlay.dismiss(),
-                    Key::Named(NamedKey::Enter) if !event.repeat => s.overlay.finish_text(),
-                    Key::Named(NamedKey::Backspace) => s.overlay.erase_letter(),
-                    _ => s.overlay.type_text(event.text.as_deref().unwrap_or_default()),
+                    Key::Named(NamedKey::Enter) if !event.repeat => s.overlay.editor.finish_text(),
+                    Key::Named(NamedKey::Backspace) => s.overlay.editor.erase_letter(),
+                    _ => s.overlay.editor.type_text(event.text.as_deref().unwrap_or_default()),
                 }
             }
             // Стрелки двигают рамку, а пока её нет — сам курсор, по одному пикселю.
@@ -1442,16 +1456,21 @@ impl ApplicationHandler<Event> for App {
                     PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Numpad2) => Some(marks::Tool::Frame),
                     PhysicalKey::Code(KeyCode::Digit3 | KeyCode::Numpad3) => Some(marks::Tool::Text),
                     PhysicalKey::Code(KeyCode::Digit4 | KeyCode::Numpad4) => Some(marks::Tool::Blur),
+                    PhysicalKey::Code(KeyCode::Digit5 | KeyCode::Numpad5) => Some(marks::Tool::Move),
                     _ => None,
                 };
                 match event.logical_key {
                     _ if tool.is_some() => tool.into_iter().for_each(|t| s.overlay.pick_tool(t)),
                     Key::Named(NamedKey::Escape) => s.dismissed |= s.overlay.dismiss(),
-                    Key::Named(NamedKey::Backspace) => undo = s.overlay.selecting(),
-                    _ if s.ctrl && event.physical_key == PhysicalKey::Code(KeyCode::KeyZ) => undo = s.overlay.selecting(),
+                    Key::Named(NamedKey::Backspace) => undo = selecting && s.overlay.editor.undo(),
+                    Key::Named(NamedKey::Delete) => undo = selecting && s.overlay.editor.delete(),
+                    _ if s.ctrl && event.physical_key == PhysicalKey::Code(KeyCode::KeyZ) => undo = selecting && s.overlay.editor.undo(),
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     Key::Named(NamedKey::Tab) => s.overlay.jump(1),
+                    _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyC) && s.overlay.editor.tool.is_some() => {
+                        s.overlay.editor.paint(s.overlay.editor.pen.paint + 1);
+                    }
                     _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyR) => taken = s.overlay.repeat(),
                     _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyT) && s.overlay.selecting() => {
                         s.timer = Some(if s.overlay.precise { 5 } else { 3 });
@@ -1469,9 +1488,16 @@ impl ApplicationHandler<Event> for App {
         if let Some(gl) = &self.gl {
             gl.window.set_cursor(s.overlay.cursor());
         }
-        self.stamp(); // до сохранения: недописанная подпись тоже должна попасть в снимок
-        if undo && self.unstamp() {
-            self.play(Sound::Undo);
+        if selecting {
+            self.pen = s.overlay.editor.pen;
+            // До сохранения: недописанная подпись тоже должна попасть в снимок.
+            let want = s.overlay.baked();
+            let fewer = want.len() < s.stamped.len();
+            if self.stamp(&want) && !undo {
+                self.play(Sound::Mark);
+            } else if undo && fewer {
+                self.play(Sound::Undo);
+            }
         }
         if let Some(rect) = taken {
             let style = self.settings.style;
@@ -1483,7 +1509,12 @@ impl ApplicationHandler<Event> for App {
         }
         // Закрываясь, оверлей открывает настоящий экран, а на нём пометок нет.
         if self.session.as_ref().is_some_and(|s| s.overlay.leaving()) {
-            while self.unstamp() {}
+            self.stamp(&[]);
+            if let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) {
+                if let Some(patch) = s.under.take() {
+                    restore(&patch, &mut s.shot, &mut gl.gfx);
+                }
+            }
         }
     }
 
@@ -1563,6 +1594,7 @@ fn main() {
         choosing: false,
         away: false,
         last: None,
+        pen: editor::Pen::default(),
         heard: 0.0,
         worker: None,
         hotkeys: None,
