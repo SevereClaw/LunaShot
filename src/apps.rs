@@ -1,5 +1,5 @@
 //! Какая программа видна в снятом месте: по ней называется папка со снимками.
-use crate::{capture::Rect, scene::Pane};
+use crate::{log, capture::Rect, scene::Pane, wgc::{self, Picture}};
 use std::{mem, path::Path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
@@ -34,6 +34,13 @@ impl Windows {
         }
     }
 
+    /// Окно, где человек был до снимка, по большей части лежит в этой части рабочего стола.
+    pub fn front_is_in(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
+        let Some((_, r)) = self.list.iter().find(|(w, _)| *w == self.front) else { return false };
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        cx >= x && cy >= y && cx < x + w as i32 && cy < y + h as i32
+    }
+
     /// Возвращает человека туда, где он был до снимка. Вызывать, пока оверлей ещё активен:
     /// потом Windows не разрешит, а сама выберет случайное соседнее окно.
     pub fn give_back(&self) {
@@ -56,8 +63,28 @@ impl Windows {
         (0..all.len())
             .filter(|i| !is_desktop(self.list[*i].0))
             .filter_map(|i| all[i].filter(|r| in_sight(*r, &all[..i])).map(|r| (i, r)))
-            .map(|(i, rect)| Pane { rect, name: name(self.list[i].0) })
+            .map(|(i, rect)| Pane { rect, name: name(self.list[i].0), id: i, covered: self.is_covered(i) })
             .collect()
+    }
+
+    /// Лежит ли на окне хоть краем другое.
+    fn is_covered(&self, i: usize) -> bool {
+        let r = self.list[i].1;
+        self.list[..i].iter().any(|(_, a)| a.left < r.right && a.right > r.left && a.top < r.bottom && a.bottom > r.top)
+    }
+
+    /// Снимает окно без тех, что на нём лежат, и говорит, где оно на рабочем столе.
+    pub fn shoot(&self, id: usize) -> Option<(Picture, i32, i32)> {
+        let (w, r) = self.list[id];
+        let p = wgc::window(w as isize)?;
+        // Размер не тот — окно успело измениться или снялось с полями: лучше оставить как видно.
+        let same = |a: u32, b: i32| (a as i32 - b).abs() <= 2;
+        if same(p.w, r.right - r.left) && same(p.h, r.bottom - r.top) {
+            return Some((p, r.left, r.top));
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        log::write(&format!("Закрытое окно {w}×{h} снялось размером {}×{}, оставлено как видно", p.w, p.h));
+        None
     }
 
     /// Программа, чьё окно лежит сверху в этой точке рабочего стола.

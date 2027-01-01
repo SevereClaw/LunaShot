@@ -1,5 +1,5 @@
 //! Настройки: оформление, клавиша снимка, обновления. Хранятся строками «ключ = значение».
-use crate::gfx::Look;
+use crate::{gfx::Look, output};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use std::{fs, path::{Path, PathBuf}};
 
@@ -11,6 +11,7 @@ pub struct Style {
     pub speed: f32,
     pub water: f32, // яркость бликов
     pub spokes: f32, // лучей у трещины: чем больше, тем мельче осколки
+    pub sound: f32, // громкость, 0 — тишина
     pub animation: bool,
     pub flash: bool,
     pub band: bool,
@@ -24,6 +25,7 @@ impl Style {
     pub const SATURATION: (f32, f32) = (0.0, 1.5);
     pub const SPEED: (f32, f32) = (0.5, 2.5);
     pub const WATER: (f32, f32) = (0.0, 2.0);
+    pub const SOUND: (f32, f32) = (0.0, 1.0);
     pub const SPOKES: (f32, f32) = (9.0, 27.0);
 
     pub fn look(&self) -> Look {
@@ -39,6 +41,7 @@ impl Default for Style {
             speed: 1.0,
             water: 1.0,
             spokes: 15.0,
+            sound: 0.5,
             animation: true,
             flash: true,
             band: true,
@@ -56,6 +59,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Запуск вместе с Windows. В файл не пишется: хранит его реестр.
     pub autostart: bool,
+    /// Своя папка для снимков; `None` — «Изображения\Lunashot».
+    pub folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -65,6 +70,7 @@ impl Default for Settings {
             hotkey: HotKey::new(None, Code::PrintScreen),
             auto_update: true,
             autostart: false,
+            folder: None,
         }
     }
 }
@@ -87,12 +93,18 @@ impl Settings {
         fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 
+    /// Куда сохранять снимки.
+    pub fn folder(&self) -> PathBuf {
+        self.folder.clone().unwrap_or_else(output::default_folder)
+    }
+
     fn format(&self) -> String {
         let s = &self.style;
-        format!(
+        let folder = self.folder.as_ref().map_or(String::new(), |f| format!("folder = {}\n", f.display()));
+        folder + &format!(
             "hotkey = {}\nauto_update = {}\nhue = {}\nsaturation = {}\nspeed = {}\nwater = {}\n\
-             spokes = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\nhint = {}\nelsewhere = {}\n",
-            self.hotkey, self.auto_update, s.hue, s.saturation, s.speed, s.water, s.spokes,
+             spokes = {}\nsound = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\nhint = {}\nelsewhere = {}\n",
+            self.hotkey, self.auto_update, s.hue, s.saturation, s.speed, s.water, s.spokes, s.sound,
             s.animation, s.flash, s.band, s.bubbles, s.hint, s.elsewhere,
         )
     }
@@ -117,12 +129,14 @@ impl Settings {
                         out.hotkey = k;
                     }
                 }
+                "folder" => out.folder = Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
                 "auto_update" => flag(&mut out.auto_update, v),
                 "hue" => number(&mut s.hue, v, Style::HUE),
                 "saturation" => number(&mut s.saturation, v, Style::SATURATION),
                 "speed" => number(&mut s.speed, v, Style::SPEED),
                 "water" => number(&mut s.water, v, Style::WATER),
                 "spokes" => number(&mut s.spokes, v, Style::SPOKES),
+                "sound" => number(&mut s.sound, v, Style::SOUND),
                 "animation" => flag(&mut s.animation, v),
                 "flash" => flag(&mut s.flash, v),
                 "band" => flag(&mut s.band, v),
@@ -197,6 +211,7 @@ mod tests {
                 speed: 2.0,
                 water: 0.0,
                 spokes: 27.0,
+                sound: 0.0,
                 animation: false,
                 flash: false,
                 band: false,
@@ -207,6 +222,7 @@ mod tests {
             hotkey: HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit4),
             auto_update: false,
             autostart: false,
+            folder: Some(r"D:\Мои снимки = 2027".into()),
         };
         let dir = std::env::temp_dir().join(format!("lunashot-settings-{}", std::process::id()));
         let file = dir.join("settings.txt");
@@ -218,7 +234,7 @@ mod tests {
 
     #[test]
     fn broken_values_fall_back_to_defaults() {
-        let s = Settings::parse("мусор\nhue = NaN\nspeed = 900\nflash = да\nhotkey = что-то\nband = false");
+        let s = Settings::parse("мусор\nhue = NaN\nspeed = 900\nflash = да\nfolder = куда-нибудь\nhotkey = что-то\nband = false");
         let want = Style { speed: Style::SPEED.1, band: false, ..Style::default() };
         assert_eq!(s, Settings { style: want, ..Settings::default() });
         assert_eq!(Settings::load(Path::new("нет такого файла")), Settings::default());
