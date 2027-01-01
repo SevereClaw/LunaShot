@@ -8,6 +8,7 @@ mod gallery;
 mod gfx;
 mod hook;
 mod launcher;
+mod marks;
 mod output;
 mod preview;
 mod scene;
@@ -50,7 +51,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
     Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
-    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
         MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
@@ -121,6 +122,8 @@ struct Session {
     clipped: bool,
     /// Закрыт клавишей Esc или правой кнопкой.
     dismissed: bool,
+    /// Что было под каждой пометкой, от первой к последней.
+    patches: Vec<marks::Patch>,
 }
 
 struct App {
@@ -721,7 +724,7 @@ impl App {
         if many {
             hint += "   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ";
         }
-        self.open(shot, windows, panes, hint + "   /   ESC — ОТМЕНА");
+        self.open(shot, windows, panes, hint + "   /   1, 2, 3, 4 — ПОМЕТКИ   /   ESC — ОТМЕНА");
         Ok(())
     }
 
@@ -745,7 +748,7 @@ impl App {
             place(&gl.window, &shot);
         }
         hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, patches: Vec::new() });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -800,6 +803,28 @@ impl App {
             }
             let _ = self.proxy.send_event(Event::Idle);
         }
+    }
+
+    /// Впечатывает готовые пометки в снимок.
+    fn stamp(&mut self) {
+        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
+        for mark in s.overlay.take_marks() {
+            if let Some(patch) = mark.stamp(&mut s.shot, gl.gfx.font(gfx::Face::Semi)) {
+                let r = patch.rect;
+                gl.gfx.patch_shot(&marks::copy(&s.shot, r), r.x, r.y, r.w, r.h);
+                s.patches.push(patch);
+            }
+        }
+    }
+
+    /// Убирает последнюю пометку. `false` — убирать нечего.
+    fn unstamp(&mut self) -> bool {
+        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return false };
+        let Some(patch) = s.patches.pop() else { return false };
+        patch.restore(&mut s.shot);
+        let r = patch.rect;
+        gl.gfx.patch_shot(&patch.bgra, r.x, r.y, r.w, r.h);
+        true
     }
 
     fn deliver(&mut self, rect: capture::Rect) {
@@ -986,6 +1011,7 @@ impl ApplicationHandler<Event> for App {
         }
         let Some(s) = &mut self.session else { return };
         let mut taken = None;
+        let mut undo = false;
         match event {
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 let size = PhysicalSize::new(s.shot.w, s.shot.h + EXTRA_ROWS as u32);
@@ -998,22 +1024,40 @@ impl ApplicationHandler<Event> for App {
                 (MouseButton::Left, ElementState::Pressed) => s.overlay.press(),
                 (MouseButton::Left, ElementState::Released) => taken = s.overlay.release(),
                 (MouseButton::Right, ElementState::Pressed) => {
-                    s.dismissed = true;
-                    s.overlay.dismiss();
+                    s.dismissed |= s.overlay.dismiss();
                 }
                 _ => {}
             },
             WindowEvent::MouseWheel { delta: MouseScrollDelta::LineDelta(_, y), .. } if y != 0.0 => {
                 s.overlay.jump(if y < 0.0 { 1 } else { -1 });
             }
+            // Пока печатают подпись, все клавиши — её, вместе с повторами при удержании.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && s.overlay.is_typing() =>
+            {
+                match event.logical_key {
+                    Key::Named(NamedKey::Escape) if !event.repeat => s.dismissed |= s.overlay.dismiss(),
+                    Key::Named(NamedKey::Enter) if !event.repeat => s.overlay.finish_text(),
+                    Key::Named(NamedKey::Backspace) => s.overlay.erase_letter(),
+                    _ => s.overlay.type_text(event.text.as_deref().unwrap_or_default()),
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
+                let tool = match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1) => Some(marks::Tool::Arrow),
+                    PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Numpad2) => Some(marks::Tool::Frame),
+                    PhysicalKey::Code(KeyCode::Digit3 | KeyCode::Numpad3) => Some(marks::Tool::Text),
+                    PhysicalKey::Code(KeyCode::Digit4 | KeyCode::Numpad4) => Some(marks::Tool::Blur),
+                    _ => None,
+                };
+                let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0;
                 match event.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        s.dismissed = true;
-                        s.overlay.dismiss();
-                    }
+                    _ if tool.is_some() => tool.into_iter().for_each(|t| s.overlay.pick_tool(t)),
+                    Key::Named(NamedKey::Escape) => s.dismissed |= s.overlay.dismiss(),
+                    Key::Named(NamedKey::Backspace) => undo = s.overlay.selecting(),
+                    _ if ctrl && event.physical_key == PhysicalKey::Code(KeyCode::KeyZ) => undo = s.overlay.selecting(),
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     Key::Named(NamedKey::Tab) => s.overlay.jump(1),
@@ -1023,11 +1067,19 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             // Alt+F4 закрывает оверлей, а не программу.
-            WindowEvent::CloseRequested => s.overlay.dismiss(),
+            WindowEvent::CloseRequested => s.overlay.cancel(),
             _ => {}
+        }
+        self.stamp(); // до сохранения: недописанная подпись тоже должна попасть в снимок
+        if undo {
+            self.unstamp();
         }
         if let Some(rect) = taken {
             self.deliver(rect);
+        }
+        // Закрываясь, оверлей открывает настоящий экран, а на нём пометок нет.
+        if self.session.as_ref().is_some_and(|s| s.overlay.leaving()) {
+            while self.unstamp() {}
         }
     }
 

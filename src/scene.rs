@@ -1,6 +1,7 @@
 //! Сценарий оверлея: выбор области и анимация снимка.
 use crate::capture::Rect;
 use crate::gfx::{fade, Color, Face, Fill, Gfx, Look, ScreenPass, Xf};
+use crate::marks::{Mark, Shape, Tool};
 use crate::settings::Style;
 use chrono::{Datelike, Local, Utc};
 
@@ -117,6 +118,12 @@ pub struct Overlay {
     hint: String,
     /// Отправить снимок на сайт. `None` — отправлять некому, и клавиши нет.
     site: Option<bool>,
+    /// Выбранная пометка: мышь рисует её, а не выбирает область.
+    tool: Option<Tool>,
+    /// Подпись, которую сейчас печатают.
+    typing: Option<([f32; 2], String)>,
+    /// Готовые пометки, ещё не впечатанные в снимок.
+    marks: Vec<Mark>,
     pub style: Style,
 }
 
@@ -137,6 +144,9 @@ impl Overlay {
             phase: Phase::Select,
             hint,
             site: None,
+            tool: None,
+            typing: None,
+            marks: Vec::new(),
             style,
         }
     }
@@ -148,7 +158,7 @@ impl Overlay {
     /// Перепрыгнуть на следующее (`1`) или предыдущее (`-1`) окно.
     pub fn jump(&mut self, step: isize) {
         let n = self.panes.len() as isize;
-        if n == 0 || self.drag.is_some() || !matches!(self.phase, Phase::Select) {
+        if n == 0 || self.drag.is_some() || self.tool.is_some() || !matches!(self.phase, Phase::Select) {
             return;
         }
         let from = self.aim().map_or(if step > 0 { -1 } else { n }, |i| i as isize);
@@ -168,6 +178,70 @@ impl Overlay {
     /// Начало выделения, если мышь уже потянули, а не просто нажали.
     fn pulling(&self) -> Option<[f32; 2]> {
         self.drag.filter(|from| !near(self.mouse, *from, CLICK_SLOP))
+    }
+
+    /// Выбирает пометку; та же клавиша ещё раз возвращает к выбору области.
+    pub fn pick_tool(&mut self, tool: Tool) {
+        if matches!(self.phase, Phase::Select) && self.drag.is_none() {
+            self.finish_text();
+            self.tool = if self.tool == Some(tool) { None } else { Some(tool) };
+        }
+    }
+
+    /// Клавиатура занята подписью.
+    pub fn is_typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        if let Some((_, text)) = &mut self.typing {
+            text.extend(s.chars().filter(|c| !c.is_control()));
+        }
+    }
+
+    pub fn erase_letter(&mut self) {
+        if let Some((_, text)) = &mut self.typing {
+            text.pop();
+        }
+    }
+
+    pub fn finish_text(&mut self) {
+        if let Some((at, text)) = self.typing.take().filter(|(_, t)| !t.trim().is_empty()) {
+            self.marks.push(Mark { shape: Shape::Text(at, text), unit: self.unit(at) });
+        }
+    }
+
+    /// Пометки, которые пора впечатать в снимок.
+    pub fn take_marks(&mut self) -> Vec<Mark> {
+        std::mem::take(&mut self.marks)
+    }
+
+    /// Область ещё выбирают: пометки можно ставить и убирать.
+    pub fn selecting(&self) -> bool {
+        matches!(self.phase, Phase::Select)
+    }
+
+    /// Оверлей закрывается без показа итога.
+    pub fn leaving(&self) -> bool {
+        matches!(self.phase, Phase::Cancel(_))
+    }
+
+    /// Масштаб пометки — по монитору, на котором её начали.
+    fn unit(&self, at: [f32; 2]) -> f32 {
+        let m = self.screens.iter().find(|m| m.has(at)).copied().unwrap_or_else(|| self.screen());
+        m.h as f32 / 1080.0
+    }
+
+    /// Пометка, которую сейчас тянут мышью.
+    fn stroke(&self) -> Option<Mark> {
+        let from = self.pulling()?;
+        let shape = match self.tool? {
+            Tool::Arrow => Shape::Arrow(from, self.mouse),
+            Tool::Frame => Shape::Frame(self.selection(from)),
+            Tool::Blur => Shape::Blur(self.selection(from)),
+            Tool::Text => return None,
+        };
+        Some(Mark { shape, unit: self.unit(from) })
     }
 
     fn take_pane(&mut self, i: usize) -> Rect {
@@ -194,6 +268,10 @@ impl Overlay {
 
     pub fn press(&mut self) {
         match self.phase {
+            Phase::Select if self.tool == Some(Tool::Text) => {
+                self.finish_text();
+                self.typing = Some((self.mouse, String::new()));
+            }
             Phase::Select => self.drag = Some(self.mouse),
             _ => self.skip(),
         }
@@ -201,6 +279,11 @@ impl Overlay {
 
     /// Возвращает область, если снимок сделан.
     pub fn release(&mut self) -> Option<Rect> {
+        if self.tool.is_some() {
+            self.marks.extend(self.stroke());
+            self.drag = None;
+            return None;
+        }
         let pulled = self.pulling();
         self.drag.take()?;
         Some(match (pulled, self.aim()) {
@@ -239,15 +322,30 @@ impl Overlay {
         }
     }
 
-    /// Esc или правая кнопка: отмена выбора либо пропуск анимации.
-    pub fn dismiss(&mut self) {
-        match self.phase {
-            Phase::Select => {
-                self.drag = None;
-                self.phase = Phase::Cancel(self.now);
-            }
-            _ => self.skip(),
+    /// Esc или правая кнопка: шаг назад от пометки, отмена выбора либо пропуск анимации.
+    /// `false` — оверлей остаётся: бросили только подпись, линию или выбранную пометку.
+    pub fn dismiss(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Select) {
+            self.skip();
+            return true;
         }
+        if self.tool.is_some() {
+            if self.typing.take().is_none() && self.drag.take().is_none() {
+                self.tool = None;
+            }
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
+    /// Закрывает выбор сразу, на каком бы шаге он ни был.
+    pub fn cancel(&mut self) {
+        if !matches!(self.phase, Phase::Select) {
+            return self.skip();
+        }
+        (self.tool, self.typing, self.drag) = (None, None, None);
+        self.phase = Phase::Cancel(self.now);
     }
 
     /// `false` — показать итог негде: анимация выключена или уже закончилась.
@@ -314,7 +412,8 @@ impl Overlay {
     /// Рамка догоняет окно, а на первом сжимается вокруг него.
     fn chase(&mut self, dt: f32) {
         self.locked = self.locked.filter(|_| self.held().is_some()); // вернувшаяся мышь выбор не вернёт
-        let free = matches!(self.phase, Phase::Select) && self.pulling().is_none() && self.now > OPEN * 0.6;
+        let free = matches!(self.phase, Phase::Select) && self.pulling().is_none() && self.tool.is_none()
+            && self.now > OPEN * 0.6;
         let goal = self.aim().filter(|_| free).map(|i| {
             let r = self.panes[i].rect;
             [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
@@ -341,6 +440,8 @@ impl Overlay {
     }
 
     fn take(&mut self, rect: Rect) -> Rect {
+        self.finish_text();
+        self.tool = None;
         if !self.style.animation {
             self.phase = Phase::Cancel(self.now);
             return rect;
@@ -364,7 +465,7 @@ impl Overlay {
         self.now += dt;
         g.look = self.style.look();
         self.chase(dt);
-        let target = if self.pulling().is_some() { 0.0 } else { 1.0 };
+        let target = if self.pulling().is_some() || self.is_typing() { 0.0 } else { 1.0 };
         self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
         self.dodge(dt);
         let mut alive = true;
@@ -392,17 +493,27 @@ impl Overlay {
         let (w, h) = (m.w as f32, m.h as f32);
         let mouse = [self.mouse[0] - m.x as f32, self.mouse[1] - m.y as f32];
         let u = h / 1080.0;
-        let rect = self.pulling().map(|from| self.selection(from));
+        let rect = self.pulling().filter(|_| self.tool.is_none()).map(|from| self.selection(from));
         let grip = self.grip.map(|[x0, y0, x1, y1]| {
             let (x, y) = (m.x as f32, m.y as f32);
             [x0 - x, y0 - y, x1 - x, y1 - y]
         });
-        let sel = rect.map(|r| local(r, *m)).or(grip).unwrap_or([0.0; 4]);
+        // Пометки рисуют на снимке, каким он и будет, без воды.
+        let canvas = self.tool.map(|_| [0.0, 0.0, w, h]);
+        let sel = canvas.or(rect.map(|r| local(r, *m))).or(grip).unwrap_or([0.0; 4]);
         g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, sel, ripple: [0.0; 3] });
         // Надписи — под рамкой: подпись окна должна читаться всегда.
         if hud > 0.01 {
             let i = self.screens.iter().position(|s| s == m).unwrap_or(0);
             self.draw_hud(g, w, h, hud, self.aside[i]);
+        }
+        let typed = self.typing.as_ref().map(|(at, t)| Mark { shape: Shape::Text(*at, t.clone()), unit: self.unit(*at) });
+        if let Some(mark) = self.stroke().or(typed) {
+            g.flush();
+            let look = std::mem::replace(&mut g.look, Look::PLAIN);
+            mark.preview(g, [m.x as f32, m.y as f32], (self.now * 2.0).fract() < 0.6);
+            g.flush();
+            g.look = look;
         }
 
         if rect.is_some() {
@@ -460,7 +571,7 @@ impl Overlay {
 
     /// Подсказку можно убрать, но об отправке на сайт человек должен знать всегда.
     fn shows_hint(&self) -> bool {
-        self.style.hint || self.to_site()
+        self.style.hint || self.to_site() || self.tool.is_some()
     }
 
     /// Подсказка слева снизу.
@@ -469,12 +580,24 @@ impl Overlay {
         let k = out_back(span(self.now, 0.16, 0.38)) * hud;
         let a = clamp01(k * 1.2);
         let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
-        let title = if self.to_site() { "СНИМОК НА САЙТ" } else { "ВЫДЕЛИ ОБЛАСТЬ" };
+        let title = match self.tool {
+            Some(tool) => tool.title(),
+            None if self.to_site() => "СНИМОК НА САЙТ",
+            None => "ВЫДЕЛИ ОБЛАСТЬ",
+        };
         let hint = match self.site {
+            _ if self.tool.is_some() => {
+                let how = if self.tool == Some(Tool::Text) { "ЩЕЛКНИ И ПИШИ   /   ENTER — ГОТОВО" } else { "ТЯНИ МЫШЬЮ" };
+                let site = if self.to_site() { "   /   СНИМОК УЙДЕТ НА САЙТ" } else { "" };
+                format!("{how}   /   BACKSPACE — УБРАТЬ ПОСЛЕДНЮЮ   /   ESC — К ВЫБОРУ ОБЛАСТИ{site}")
+            }
             None => self.hint.clone(),
             Some(on) => format!("{}   /   S — {}", self.hint, if on { "НЕ НА САЙТ" } else { "НА САЙТ" }),
         };
         let long = g.text_width(Face::Black, 100.0, title) + 190.0;
+        if let Some(tool) = self.tool {
+            self.draw_tools(g, xf, tool, a);
+        }
         g.slab(xf, -80.0, -150.0, long + 22.0, 116.0, 34.0, fade(AZURE, a));
         g.slab(xf, -80.0, -162.0, long, 116.0, 34.0, fade(INK, a));
         g.text(xf, 64.0, -69.0, Face::Black, 100.0, title, fade(WHITE, a));
@@ -483,6 +606,19 @@ impl Overlay {
         let tw = g.text_width(Face::Semi, px, &hint);
         g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
         g.text(xf, 66.0, -17.0 + px / 3.0, Face::Semi, px, &hint, fade(NAVY, a));
+    }
+
+    /// Ряд пометок с их клавишами над подсказкой.
+    fn draw_tools(&self, g: &mut Gfx, xf: Xf, now: Tool, a: f32) {
+        let mut x = 62.0;
+        for (i, tool) in Tool::ALL.into_iter().enumerate() {
+            let text = format!("{}   {}", i + 1, tool.title());
+            let w = g.text_width(Face::Black, 30.0, &text) + 40.0;
+            let (back, ink) = if tool == now { (WHITE, NAVY) } else { (INK, WHITE) };
+            g.slab(xf, x, -216.0, w, 42.0, 12.0, fade(back, a));
+            g.text(xf, x + 26.0, -184.0, Face::Black, 30.0, &text, fade(ink, a));
+            x += w + 8.0;
+        }
     }
 
     fn draw_hud(&self, g: &mut Gfx, w: f32, h: f32, hud: f32, aside: f32) {
@@ -1111,6 +1247,79 @@ mod tests {
         assert!(matches!(o.phase, Phase::Cancel(_)));
         let status = Status { ok: false, title: String::new(), detail: String::new() };
         assert!(!o.set_status(status), "ошибку должен показать кто-то другой");
+    }
+
+    #[test]
+    fn marks_are_drawn_before_the_shot() {
+        let mut o = with_windows();
+        o.pick_tool(Tool::Arrow);
+        o.mouse = [200.0, 200.0];
+        o.press();
+        assert_eq!(o.release(), None, "щелчок не рисует и не снимает");
+        assert_eq!(o.take_marks(), []);
+        o.press();
+        o.mouse = [300.0, 260.0];
+        o.pick_tool(Tool::Blur); // посреди линии пометка не меняется
+        assert_eq!(o.release(), None);
+        let arrow = Mark { shape: Shape::Arrow([200.0, 200.0], [300.0, 260.0]), unit: 1.0 };
+        assert_eq!(o.take_marks(), [arrow]);
+        o.pick_tool(Tool::Blur);
+        o.mouse = [2000.0, 200.0];
+        o.press();
+        o.mouse = [2099.0, 299.0];
+        o.release();
+        let blur = Mark { shape: Shape::Blur(Rect { x: 2000, y: 200, w: 100, h: 100 }), unit: 1024.0 / 1080.0 };
+        assert_eq!(o.take_marks(), [blur], "масштаб — по монитору, где рисуют");
+        o.pick_tool(Tool::Blur);
+        assert_eq!(drag(&mut o, [10.0, 10.0], [109.0, 59.0]), Rect { x: 10, y: 10, w: 100, h: 50 });
+    }
+
+    #[test]
+    fn caption_is_typed_and_never_lost() {
+        let text = |o: &mut Overlay| match o.take_marks().pop().map(|m| m.shape) {
+            Some(Shape::Text(_, t)) => t,
+            other => panic!("подписи нет: {other:?}"),
+        };
+        let mut o = overlay();
+        o.pick_tool(Tool::Text);
+        o.press();
+        assert!(o.is_typing());
+        o.type_text("Ёжж\r\u{1b}");
+        o.erase_letter();
+        o.finish_text();
+        assert!(!o.is_typing());
+        assert_eq!(text(&mut o), "Ёж");
+        o.press();
+        o.type_text("раз");
+        o.press(); // щелчок в другом месте
+        assert_eq!(text(&mut o), "раз");
+        o.type_text("  ");
+        o.finish_text();
+        assert_eq!(o.take_marks(), [], "пустая подпись не нужна");
+        o.press();
+        o.type_text("два");
+        o.take_screen().unwrap();
+        assert_eq!(text(&mut o), "два", "снимок забирает и недописанное");
+    }
+
+    #[test]
+    fn escape_goes_back_one_step_at_a_time() {
+        let mut o = overlay();
+        o.pick_tool(Tool::Text);
+        o.press();
+        o.type_text("нет");
+        assert!(!o.dismiss());
+        assert!(!o.is_typing() && o.tool.is_some());
+        assert!(!o.dismiss());
+        assert!(o.tool.is_none() && o.selecting());
+        assert!(o.dismiss() && o.leaving());
+        assert_eq!(o.take_marks(), []);
+        o.pick_tool(Tool::Arrow);
+        assert!(o.tool.is_none());
+        let mut o = overlay();
+        o.pick_tool(Tool::Arrow);
+        o.cancel();
+        assert!(o.leaving(), "Alt+F4 закрывает сразу");
     }
 
     #[test]

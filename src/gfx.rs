@@ -275,6 +275,23 @@ impl Gfx {
         }
     }
 
+    /// Обновляет на видеокарте изменившуюся часть снимка.
+    pub fn patch_shot(&mut self, bgra: &[u8], x: u32, y: u32, w: u32, h: u32) {
+        assert!(bgra.len() == (w * h * 4) as usize);
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.shot));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, x as i32, y as i32, w as i32, h as i32, glow::BGRA,
+                glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bgra)),
+            );
+            self.gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+    }
+
+    pub fn font(&self, face: Face) -> &fontdue::Font {
+        &self.fonts[face as usize]
+    }
+
     pub fn drop_thumbs(&mut self) {
         self.size_thumbs(1, 1);
         self.has_thumbs = false;
