@@ -1,6 +1,6 @@
 //! Захват экрана: один монитор или весь рабочий стол.
 //! Обычно хватает GDI, остальное доснимает `wgc`.
-use crate::wgc;
+use crate::{log, wgc};
 use std::{mem, ptr};
 use windows_sys::Win32::{
     Foundation::{LPARAM, POINT, RECT},
@@ -81,7 +81,10 @@ impl Shot {
         }
         let list: Vec<_> = bad.iter().map(|(_, job)| *job).collect();
         for ((r, _), picture) in bad.iter().zip(wgc::monitors(&list)) {
-            if let Some(mut p) = picture.filter(|p| (p.w, p.h) == (r.w, r.h)) {
+            let Some(mut p) = picture else { continue };
+            if (p.w, p.h) != (r.w, r.h) {
+                log::write(&format!("Монитор {}×{} снялся размером {}×{}", r.w, r.h, p.w, p.h));
+            } else {
                 p.bgra.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
                 self.paste(&p, r.x as i64, r.y as i64, *r);
             }

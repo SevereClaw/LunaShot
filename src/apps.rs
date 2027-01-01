@@ -1,5 +1,5 @@
 //! Какая программа видна в снятом месте: по ней называется папка со снимками.
-use crate::{capture::Rect, scene::Pane, wgc::{self, Picture}};
+use crate::{log, capture::Rect, scene::Pane, wgc::{self, Picture}};
 use std::{mem, path::Path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
@@ -72,7 +72,12 @@ impl Windows {
         let p = wgc::window(w as isize)?;
         // Размер не тот — окно успело измениться или снялось с полями: лучше оставить как видно.
         let same = |a: u32, b: i32| (a as i32 - b).abs() <= 2;
-        (same(p.w, r.right - r.left) && same(p.h, r.bottom - r.top)).then_some((p, r.left, r.top))
+        if same(p.w, r.right - r.left) && same(p.h, r.bottom - r.top) {
+            return Some((p, r.left, r.top));
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        log::write(&format!("Закрытое окно {w}×{h} снялось размером {}×{}, оставлено как видно", p.w, p.h));
+        None
     }
 
     /// Программа, чьё окно лежит сверху в этой точке рабочего стола.

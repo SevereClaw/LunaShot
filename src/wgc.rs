@@ -3,6 +3,7 @@
 //! GDI искажает цвета HDR-мониторов, иногда отдаёт чёрный экран вместо игры и не видит
 //! закрытую часть окна. Здесь всё это есть, но захват медленнее и бывает не везде,
 //! поэтому зовут его только по делу, а любая неудача означает «оставить как было».
+use crate::log;
 use std::{
     mem,
     thread,
@@ -63,14 +64,26 @@ pub fn window(hwnd: isize) -> Option<Picture> {
 fn run(list: Vec<(Source, Option<f32>)>) -> Vec<Option<Picture>> {
     let n = list.len();
     let job = move || {
-        let lost = || (0..n).map(|_| None).collect();
+        let lost = |why: &str| {
+            log::write(&format!("Windows Graphics Capture не работает: {why}"));
+            (0..n).map(|_| None).collect()
+        };
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-                return lost();
+                return lost("в этой Windows его нет");
             }
-            let Ok(gpu) = Gpu::new() else { return lost() };
-            list.into_iter().map(|(s, white)| gpu.grab(s, white).ok()).collect()
+            let gpu = match Gpu::new() {
+                Ok(gpu) => gpu,
+                Err(e) => return lost(&e.to_string()),
+            };
+            let grab = |(s, white): (Source, Option<f32>)| {
+                let what = if matches!(s, Source::Window(_)) { "Закрытое окно" } else { "Монитор" };
+                let hdr = if white.is_some() { " в HDR" } else { "" };
+                let name = format!("{what}{hdr} не снят через Windows Graphics Capture");
+                log::check(&name, gpu.grab(s, white).map_err(|e| e.to_string())).ok()
+            };
+            list.into_iter().map(grab).collect()
         }
     };
     thread::spawn(job).join().unwrap_or_default()

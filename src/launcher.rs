@@ -54,6 +54,7 @@ enum Item {
     Hint,
     Elsewhere,
     Reset,
+    Errors,
     Hotkey,
     Folder,
     AutoStart,
@@ -64,9 +65,9 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 20] = [
+const ITEMS: [Item; 21] = [
     Hue, Saturation, Speed, Water, Spokes, Volume, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
-    Reset,
+    Reset, Errors,
     Hotkey, Folder, AutoStart, AutoUpdate, Update, Shoot, Shots,
 ];
 
@@ -81,6 +82,7 @@ pub enum Action {
     Update,
     /// Выбрать папку для снимков.
     PickFolder,
+    OpenLog,
     Shoot,
     OpenGallery,
     Gallery(Choice),
@@ -145,7 +147,8 @@ impl Item {
             Bubbles => row(9.0),
             Hint => row(10.0),
             Elsewhere => row(11.0),
-            Reset => row(12.0),
+            Reset => [40.0, 126.0 + 12.0 * 37.0, 258.0, 34.0],
+            Errors => [304.0, 126.0 + 12.0 * 37.0, 216.0, 34.0],
             Hotkey => [592.0, 346.0, 488.0, 46.0],
             Folder => [592.0, 399.0, 488.0, 34.0],
             AutoStart => [592.0, 440.0, 488.0, 34.0],
@@ -197,6 +200,7 @@ impl Item {
             Hint => "ПОДСКАЗКА СЛЕВА СНИЗУ",
             Elsewhere => "ИТОГ НА ДРУГОМ МОНИТОРЕ",
             Reset => "ВЕРНУТЬ КАК БЫЛО",
+            Errors => "ОШИБКИ",
             Hotkey => "КЛАВИША СНИМКА",
             Folder => "ПАПКА",
             AutoStart => "ЗАПУСК ВМЕСТЕ С ПК",
@@ -393,6 +397,7 @@ impl Launcher {
                 Some(Action::StartCapture)
             }
             Folder => Some(Action::PickFolder),
+            Errors => Some(Action::OpenLog),
             Update => Some(Action::Update),
             Shoot => Some(Action::Shoot),
             Shots => Some(Action::OpenGallery),
@@ -696,6 +701,10 @@ impl Launcher {
                 let tw = g.text_width(Face::Black, 38.0, item.label());
                 g.text(id, x + (w - tw) * 0.5, y + h * 0.5 + 13.5, Face::Black, 38.0, item.label(), ink);
             }
+            Errors => {
+                let at = x + w - 20.0 - g.text_width(Face::Black, 29.0, item.label());
+                g.text(id, at, base, Face::Black, 29.0, item.label(), if lit { NAVY } else { CYAN });
+            }
             _ => g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), if lit { NAVY } else { CYAN }),
         }
     }
@@ -771,6 +780,7 @@ mod tests {
         assert!((s.style.speed - 2.45).abs() < 1e-4);
 
         assert_eq!(click(&mut l, &mut s, Folder), Some(Action::PickFolder));
+        assert_eq!(click(&mut l, &mut s, Errors), Some(Action::OpenLog));
         assert_eq!(click(&mut l, &mut s, AutoStart), Some(Action::Save));
         assert!(s.autostart);
         s.auto_update = false;

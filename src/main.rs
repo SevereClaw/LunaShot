@@ -9,6 +9,7 @@ mod gallery;
 mod gfx;
 mod hook;
 mod launcher;
+mod log;
 mod marks;
 mod output;
 mod preview;
@@ -58,7 +59,7 @@ use windows_sys::Win32::{
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_SHIFT},
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetCursorPos, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
-        MB_SETFOREGROUND, MB_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW,
     },
 };
@@ -87,6 +88,7 @@ enum Event {
     Countdown(u64),
     OpenLauncher,
     OpenFolder,
+    OpenLog,
     OpenSiteFolder,
     /// Отправить на сайт последний снимок.
     ShareLatest,
@@ -178,7 +180,12 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn error(text: &str) {
-    let flags = MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND;
+    log::write(text);
+    message(text, MB_ICONERROR);
+}
+
+fn message(text: &str, icon: u32) {
+    let flags = icon | MB_TOPMOST | MB_SETFOREGROUND;
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Lunashot").as_ptr(), flags) };
 }
 
@@ -332,15 +339,16 @@ impl App {
         let site = MenuItem::new("Снимки на сайте", true, None);
         let soon = MenuItem::new("Снимок через 3 секунды", true, None);
         let later = MenuItem::new("Снимок через 5 секунд", true, None);
+        let errors = MenuItem::new("Журнал ошибок", true, None);
         let menu = Menu::with_items(&[&shoot, &soon, &later, &launcher, &folder]).map_err(|e| e.to_string())?;
         if output::site_linked() {
             menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site]).map_err(|e| e.to_string())?;
         }
-        menu.append_items(&[&PredefinedMenuItem::separator(), &quit]).map_err(|e| e.to_string())?;
+        menu.append_items(&[&PredefinedMenuItem::separator(), &errors, &quit]).map_err(|e| e.to_string())?;
         let (shoot, launcher, folder, quit) =
             (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
         let (share, site) = (share.into_id(), site.into_id());
-        let (soon, later) = (soon.into_id(), later.into_id());
+        let (soon, later, errors) = (soon.into_id(), later.into_id(), errors.into_id());
         let p = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let event = if e.id == shoot {
@@ -353,6 +361,8 @@ impl App {
                 Event::OpenLauncher
             } else if e.id == folder {
                 Event::OpenFolder
+            } else if e.id == errors {
+                Event::OpenLog
             } else if e.id == share {
                 Event::ShareLatest
             } else if e.id == site {
@@ -427,9 +437,8 @@ impl App {
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(format!("Lunashot — {name}")));
         }
-        if let Some(panel) = self.panel.as_mut().filter(|_| self.active != Some(self.settings.hotkey)) {
-            let wanted = hotkey_name(&self.settings.hotkey);
-            panel.ui.note = Some(format!("{wanted} занята другой программой. Сейчас работает: {name}"));
+        if self.active != Some(wanted) {
+            self.fail(format!("{} занята другой программой. Сейчас работает: {name}", hotkey_name(&wanted)));
         }
     }
 
@@ -460,10 +469,22 @@ impl App {
 
     fn save(&mut self) {
         if let Err(e) = self.settings.save(&settings::path()) {
-            if let Some(panel) = &mut self.panel {
-                panel.ui.note = Some(format!("Настройки не сохранились: {e}"));
-            }
+            self.fail(format!("Настройки не сохранились: {e}"));
         }
+    }
+
+    /// Строка внизу лаунчера, если он открыт.
+    fn note(&mut self, text: String) {
+        if let Some(panel) = &mut self.panel {
+            panel.ui.note = Some(text);
+            panel.window.request_redraw();
+        }
+    }
+
+    /// То же, но об ошибке: она попадает и в журнал.
+    fn fail(&mut self, text: String) {
+        log::write(&text);
+        self.note(text);
     }
 
     /// Окно выбора живёт в своём потоке: лаунчер и клавиша снимка при нём работают.
@@ -480,7 +501,7 @@ impl App {
         self.choosing = false;
         let note = match picked {
             None => return,
-            Some(Err(e)) => format!("Папка не подходит: {e}"),
+            Some(Err(e)) => return self.fail(format!("Папка не подходит: {e}")),
             Some(Ok(dir)) if dir == self.settings.folder() => return,
             Some(Ok(dir)) => {
                 let cloud = folder::in_cloud(&dir);
@@ -492,10 +513,7 @@ impl App {
                 }
             }
         };
-        if let Some(panel) = &mut self.panel {
-            panel.ui.note = Some(note);
-            panel.window.request_redraw();
-        }
+        self.note(note);
         self.save(); // после заметки: о неудаче сказать важнее
         self.refresh_gallery();
     }
@@ -508,9 +526,7 @@ impl App {
         }
         if let Err(e) = autostart::set(on, &self.exe) {
             self.settings.autostart = autostart::enabled();
-            if let Some(panel) = &mut self.panel {
-                panel.ui.note = Some(format!("Автозапуск не изменился: {e}"));
-            }
+            self.fail(format!("Автозапуск не изменился: {e}"));
         }
     }
 
@@ -668,6 +684,11 @@ impl App {
                 }
             }
             Some(Action::PickFolder) => self.pick_folder(),
+            Some(Action::OpenLog) => {
+                if !open_log() {
+                    self.note("Ошибок ещё не было".into());
+                }
+            }
             Some(Action::Shoot) => {
                 // Окно должно исчезнуть с экрана до захвата, а место под ним — перерисоваться.
                 if let Some(panel) = &mut self.panel {
@@ -708,7 +729,11 @@ impl App {
         let each = |list: &[PathBuf], act: &dyn Fn(&Path) -> Result<(), String>, done: &str| {
             let (good, bad): (Vec<_>, Vec<_>) = list.iter().map(|p| act(p)).partition(|r| r.is_ok());
             match bad.into_iter().find_map(|r| r.err()) {
-                Some(e) => format!("{done}: {}, не получилось: {}. {e}", good.len(), list.len() - good.len()),
+                Some(e) => {
+                    let text = format!("{done}: {}, не получилось: {}. {e}", good.len(), list.len() - good.len());
+                    log::write(&text);
+                    text
+                }
                 None => format!("{done}: {}", good.len()),
             }
         };
@@ -718,7 +743,7 @@ impl App {
             Choice::Folder => return open_folder(&self.settings.folder()),
             Choice::NoSite => "Чтобы отправлять снимки на сайт, установи CyberSite".into(),
             Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
-            Choice::Copy(list) => match (output::copy_shots(list), list.len()) {
+            Choice::Copy(list) => match (log::check("Снимки не скопировались", output::copy_shots(list)), list.len()) {
                 (Ok(()), 1) => "Снимок в буфере обмена".into(),
                 (Ok(()), n) => format!("В буфере обмена файлы: {n}"),
                 (Err(e), _) => format!("Не скопировалось: {e}"),
@@ -731,6 +756,7 @@ impl App {
                 let mut note = format!("В корзине: {good}");
                 if good < list.len() {
                     note += &format!(", не получилось: {}", list.len() - good);
+                    log::write(&note);
                 }
                 match list.iter().filter(on_site).count() {
                     0 => note,
@@ -798,7 +824,11 @@ impl App {
         }
         match cmd.spawn() {
             Ok(_) => el.exit(),
-            Err(e) => self.update = update::State::Failed(format!("Не удалось перезапуститься: {e}")),
+            Err(e) => {
+                let text = format!("Не удалось перезапуститься: {e}");
+                log::write(&text);
+                self.update = update::State::Failed(text);
+            }
         }
     }
 
@@ -1044,7 +1074,7 @@ impl App {
         let root = self.settings.folder();
         self.join_worker();
         self.worker = Some(thread::spawn(move || {
-            let _ = proxy.send_event(Event::Done(output::deliver(&root, rgba, rect.w, rect.h, &app, to_site)));
+            let _ = proxy.send_event(Event::Done(note_failures(&root, output::deliver(&root, rgba, rect.w, rect.h, &app, to_site))));
         }));
     }
 
@@ -1098,6 +1128,28 @@ fn open_folder(dir: &Path) {
 /// Папку показывает «Проводник», картинку — программа для просмотра.
 fn open_in_explorer(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Показывает журнал. `false` — файла нет, а значит, и ошибок не было.
+fn open_log() -> bool {
+    let file = log::path();
+    let found = file.is_file();
+    if found {
+        open_in_explorer(&file);
+    }
+    found
+}
+
+fn note_failures(root: &Path, o: output::Outcome) -> output::Outcome {
+    let site = o.site.as_ref().and_then(|r| r.as_ref().err());
+    let file = format!("Файл не записан в {}", root.display());
+    let all = [(file.as_str(), o.file.as_ref().err()), ("Буфер обмена", o.clipboard.as_ref().err()), ("Сайт", site)];
+    for (what, e) in all {
+        if let Some(e) = e {
+            log::write(&format!("Снимок. {what}: {e}"));
+        }
+    }
+    o
 }
 
 pub fn describe(o: &output::Outcome) -> Status {
@@ -1173,6 +1225,9 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::Update(state) => {
+                if let update::State::Failed(e) = &state {
+                    log::write(&format!("Обновление: {e}"));
+                }
                 self.update = state;
                 if let Some(panel) = &mut self.panel {
                     if let (update::State::Failed(e), true) = (&self.update, self.update_asked) {
@@ -1187,6 +1242,7 @@ impl ApplicationHandler<Event> for App {
                 self.restart_if_idle(el);
             }
             Event::Thumb(path, picture) => {
+                let picture = log::check(&format!("Снимок {} не читается", path.display()), picture);
                 if let (Some(gl), Some(panel)) = (&mut self.gl, &mut self.panel) {
                     if let Some(gallery) = &mut panel.ui.gallery {
                         gallery.loaded(&mut gl.gfx, path, picture);
@@ -1195,6 +1251,11 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::OpenFolder => open_folder(&self.settings.folder()),
+            Event::OpenLog => {
+                if !open_log() {
+                    message("Ошибок ещё не было", MB_ICONINFORMATION);
+                }
+            }
             Event::OpenSiteFolder => open_folder(&output::site_folder()),
             Event::ShareLatest => {
                 self.join_worker(); // последний снимок может ещё записываться
@@ -1221,7 +1282,7 @@ impl ApplicationHandler<Event> for App {
                 let lost = matches!(outcome.site, Some(Err(_)));
                 if !shown && (outcome.file.is_err() || outcome.clipboard.is_err() || lost) {
                     let s = describe(&outcome);
-                    error(&format!("{}\n{}", s.title, s.detail));
+                    message(&format!("{}\n{}", s.title, s.detail), MB_ICONERROR); // в журнале это уже есть
                 }
             }
             Event::Quit => el.exit(),
@@ -1375,7 +1436,7 @@ fn become_only_instance(wait: bool) -> bool {
 
 fn main() {
     // Без консоли сбой выглядел бы как молчаливое закрытие.
-    std::panic::set_hook(Box::new(|info| error(&format!("Программа сломалась и закроется.\n\n{info}"))));
+    std::panic::set_hook(Box::new(|info| error(&format!("Программа сломалась и закроется. Запись об этом есть в журнале ошибок.\n\n{info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     if let [flag, dir] = &args[..] {
