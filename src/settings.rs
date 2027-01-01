@@ -11,6 +11,7 @@ pub struct Style {
     pub speed: f32,
     pub water: f32, // яркость бликов
     pub spokes: f32, // лучей у трещины: чем больше, тем мельче осколки
+    pub sound: f32, // громкость, 0 — тишина
     pub animation: bool,
     pub flash: bool,
     pub band: bool,
@@ -24,6 +25,7 @@ impl Style {
     pub const SATURATION: (f32, f32) = (0.0, 1.5);
     pub const SPEED: (f32, f32) = (0.5, 2.5);
     pub const WATER: (f32, f32) = (0.0, 2.0);
+    pub const SOUND: (f32, f32) = (0.0, 1.0);
     pub const SPOKES: (f32, f32) = (9.0, 27.0);
 
     pub fn look(&self) -> Look {
@@ -39,6 +41,7 @@ impl Default for Style {
             speed: 1.0,
             water: 1.0,
             spokes: 15.0,
+            sound: 0.5,
             animation: true,
             flash: true,
             band: true,
@@ -91,8 +94,8 @@ impl Settings {
         let s = &self.style;
         format!(
             "hotkey = {}\nauto_update = {}\nhue = {}\nsaturation = {}\nspeed = {}\nwater = {}\n\
-             spokes = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\nhint = {}\nelsewhere = {}\n",
-            self.hotkey, self.auto_update, s.hue, s.saturation, s.speed, s.water, s.spokes,
+             spokes = {}\nsound = {}\nanimation = {}\nflash = {}\nband = {}\nbubbles = {}\nhint = {}\nelsewhere = {}\n",
+            self.hotkey, self.auto_update, s.hue, s.saturation, s.speed, s.water, s.spokes, s.sound,
             s.animation, s.flash, s.band, s.bubbles, s.hint, s.elsewhere,
         )
     }
@@ -123,6 +126,7 @@ impl Settings {
                 "speed" => number(&mut s.speed, v, Style::SPEED),
                 "water" => number(&mut s.water, v, Style::WATER),
                 "spokes" => number(&mut s.spokes, v, Style::SPOKES),
+                "sound" => number(&mut s.sound, v, Style::SOUND),
                 "animation" => flag(&mut s.animation, v),
                 "flash" => flag(&mut s.flash, v),
                 "band" => flag(&mut s.band, v),
@@ -197,6 +201,7 @@ mod tests {
                 speed: 2.0,
                 water: 0.0,
                 spokes: 27.0,
+                sound: 0.0,
                 animation: false,
                 flash: false,
                 band: false,

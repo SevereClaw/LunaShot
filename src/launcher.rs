@@ -45,6 +45,7 @@ enum Item {
     Speed,
     Water,
     Spokes,
+    Volume,
     Animation,
     Flash,
     Band,
@@ -61,8 +62,8 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 18] = [
-    Hue, Saturation, Speed, Water, Spokes, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
+const ITEMS: [Item; 19] = [
+    Hue, Saturation, Speed, Water, Spokes, Volume, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
     Reset,
     Hotkey, AutoStart, AutoUpdate, Update, Shoot, Shots,
 ];
@@ -126,20 +127,21 @@ pub struct Launcher {
 
 impl Item {
     fn area(self) -> [f32; 4] {
-        let row = |n: f32| [40.0, 126.0 + n * 40.0, 480.0, 36.0];
+        let row = |n: f32| [40.0, 126.0 + n * 37.0, 480.0, 34.0];
         match self {
             Hue => row(0.0),
             Saturation => row(1.0),
             Speed => row(2.0),
             Water => row(3.0),
             Spokes => row(4.0),
-            Animation => row(5.0),
-            Flash => row(6.0),
-            Band => row(7.0),
-            Bubbles => row(8.0),
-            Hint => row(9.0),
-            Elsewhere => row(10.0),
-            Reset => row(11.0),
+            Volume => row(5.0),
+            Animation => row(6.0),
+            Flash => row(7.0),
+            Band => row(8.0),
+            Bubbles => row(9.0),
+            Hint => row(10.0),
+            Elsewhere => row(11.0),
+            Reset => row(12.0),
             Hotkey => [592.0, 352.0, 488.0, 52.0],
             AutoStart => [592.0, 414.0, 488.0, 36.0],
             AutoUpdate => [592.0, 456.0, 488.0, 36.0],
@@ -156,6 +158,7 @@ impl Item {
             Speed => (&mut s.speed, Style::SPEED),
             Water => (&mut s.water, Style::WATER),
             Spokes => (&mut s.spokes, Style::SPOKES),
+            Volume => (&mut s.sound, Style::SOUND),
             _ => return None,
         })
     }
@@ -181,6 +184,7 @@ impl Item {
             Speed => "СКОРОСТЬ",
             Water => "БЛИКИ НА ВОДЕ",
             Spokes => "ОСКОЛКИ",
+            Volume => "ГРОМКОСТЬ",
             Animation => "АНИМАЦИЯ СНИМКА",
             Flash => "ВСПЫШКА",
             Band => "ЛЕНТА «СНИМОК»",

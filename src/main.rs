@@ -13,6 +13,7 @@ mod output;
 mod preview;
 mod scene;
 mod settings;
+mod sound;
 mod update;
 mod wgc;
 
@@ -35,6 +36,7 @@ use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scene::{Overlay, Pane, Status};
 use settings::{hotkey_name, is_typing_key, Settings};
+use sound::Sound;
 use std::{
     ffi::CString,
     num::NonZeroU32,
@@ -137,6 +139,8 @@ struct Session {
 struct Countdown {
     started: Instant,
     total: f32,
+    /// Последняя прозвучавшая секунда.
+    ticked: u64,
     size: [i32; 2],
 }
 
@@ -153,6 +157,8 @@ struct App {
     countdown: Option<Countdown>,
     /// Прошлая область на рабочем столе: x, y, ширина, высота.
     last: Option<(i32, i32, u32, u32)>,
+    /// Громкость, которую человек уже слышал: новую надо показать.
+    heard: f32,
     worker: Option<JoinHandle<()>>,
     hotkeys: Option<GlobalHotKeyManager>,
     /// Клавиша, которая работает сейчас: из настроек или запасная.
@@ -307,6 +313,7 @@ impl App {
         hook::start(move || {
             let _ = p.send_event(Event::Shoot);
         });
+        self.heard = self.settings.style.sound;
         self.settings.autostart = autostart::enabled();
         if self.settings.autostart {
             let _ = autostart::set(true, &self.exe); // программу могли перенести в другую папку
@@ -602,6 +609,10 @@ impl App {
             Some(Action::Save) => {
                 self.save();
                 self.apply_autostart();
+                if self.heard != self.settings.style.sound {
+                    self.heard = self.settings.style.sound;
+                    self.play(Sound::Saved(0.0));
+                }
                 if self.settings.auto_update && self.update == update::State::Idle {
                     self.check_update(true);
                 }
@@ -761,6 +772,10 @@ impl App {
         });
     }
 
+    fn play(&self, sound: Sound) {
+        sound::play(sound, self.settings.style.sound);
+    }
+
     fn start_countdown(&mut self, seconds: u64) {
         let (Some(gl), None, None) = (&self.gl, &self.session, &self.countdown) else { return };
         let Some((_, m)) = capture::monitor_under_cursor() else { return };
@@ -777,7 +792,7 @@ impl App {
             let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
             unsafe { SetWindowPos(window, HWND_TOPMOST, m.right - w - gap, m.top + gap, w, h + EXTRA_ROWS, flags) };
         }
-        self.countdown = Some(Countdown { started: Instant::now(), total: seconds as f32, size: [w, h] });
+        self.countdown = Some(Countdown { started: Instant::now(), total: seconds as f32, ticked: 0, size: [w, h] });
         self.draw_countdown();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -786,8 +801,13 @@ impl App {
     }
 
     fn draw_countdown(&mut self) {
-        let (Some(gl), Some(c)) = (&mut self.gl, &self.countdown) else { return };
+        let (Some(gl), Some(c)) = (&mut self.gl, &mut self.countdown) else { return };
         let left = c.total - c.started.elapsed().as_secs_f32();
+        let second = left.ceil().max(0.0) as u64;
+        if second != c.ticked && second > 0 {
+            c.ticked = second;
+            sound::play(Sound::Tick { last: second == 1 }, self.settings.style.sound);
+        }
         if left <= 0.0 {
             self.stop_countdown();
             return self.shoot_soon();
@@ -839,6 +859,7 @@ impl App {
     }
 
     fn open(&mut self, shot: Shot, windows: apps::Windows, panes: Vec<Pane>, mut hint: String) {
+        self.play(Sound::Open);
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
@@ -938,12 +959,14 @@ impl App {
 
     /// Впечатывает готовые пометки в снимок.
     fn stamp(&mut self) {
+        let volume = self.settings.style.sound;
         let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
         for mark in s.overlay.take_marks() {
             if let Some(patch) = mark.stamp(&mut s.shot, gl.gfx.font(gfx::Face::Semi)) {
                 let r = patch.rect;
                 gl.gfx.patch_shot(&marks::copy(&s.shot, r), r.x, r.y, r.w, r.h);
                 s.patches.push(patch);
+                sound::play(Sound::Mark, volume);
             }
         }
     }
@@ -1143,6 +1166,11 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::Done(outcome) => {
+                let style = self.settings.style;
+                let good = outcome.file.is_ok() && outcome.clipboard.is_ok() && !matches!(outcome.site, Some(Err(_)));
+                // Колокольчики — вместе с плашкой «Сохранено», когда стекло уже осыпалось.
+                let wait = if style.animation { 0.5 / style.speed } else { 0.1 };
+                self.play(if good { Sound::Saved(wait) } else { Sound::Failed });
                 self.refresh_gallery();
                 let shown = self.session.as_mut().is_some_and(|s| s.overlay.set_status(describe(&outcome)));
                 // Без анимации об удаче молчим, а о неудаче сообщаем обычным окном.
@@ -1171,6 +1199,7 @@ impl ApplicationHandler<Event> for App {
         let Some(s) = &mut self.session else { return };
         let mut taken = None;
         let mut undo = false;
+        let selecting = s.overlay.selecting();
         match event {
             // Из очереди событий, а не с клавиатуры: к разбору быстрого нажатия Shift уже отпущен.
             WindowEvent::ModifiersChanged(m) => {
@@ -1252,11 +1281,16 @@ impl ApplicationHandler<Event> for App {
             gl.window.set_cursor(s.overlay.cursor());
         }
         self.stamp(); // до сохранения: недописанная подпись тоже должна попасть в снимок
-        if undo {
-            self.unstamp();
+        if undo && self.unstamp() {
+            self.play(Sound::Undo);
         }
         if let Some(rect) = taken {
+            let style = self.settings.style;
+            let pitch = self.session.as_ref().map_or(1.0, |s| s.overlay.pitch());
+            self.play(Sound::Take { glass: style.animation.then_some((scene::BURST / style.speed, pitch)) });
             self.deliver(rect);
+        } else if selecting && self.session.as_ref().is_some_and(|s| s.overlay.leaving()) {
+            self.play(Sound::Cancel);
         }
         // Закрываясь, оверлей открывает настоящий экран, а на нём пометок нет.
         if self.session.as_ref().is_some_and(|s| s.overlay.leaving()) {
@@ -1300,6 +1334,11 @@ fn main() {
     std::panic::set_hook(Box::new(|info| error(&format!("Программа сломалась и закроется.\n\n{info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
+    if let [flag, dir] = &args[..] {
+        if flag == "--sounds" {
+            return sound::export(Path::new(dir)).unwrap_or_else(|e| error(&e));
+        }
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return error(&e.to_string()),
@@ -1333,6 +1372,7 @@ fn main() {
         session: None,
         countdown: None,
         last: None,
+        heard: 0.0,
         worker: None,
         hotkeys: None,
         active: None,
