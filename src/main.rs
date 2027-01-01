@@ -14,6 +14,7 @@ mod preview;
 mod scene;
 mod settings;
 mod update;
+mod wgc;
 
 use capture::Shot;
 use gfx::Gfx;
@@ -47,14 +48,15 @@ use tray_icon::{
     MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0},
-    Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
+    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0},
+    Graphics::Gdi::{CreatePolygonRgn, CreateRectRgn, SetWindowRgn, WINDING},
     Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
     UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_SHIFT},
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetCursorPos, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
-        MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
+        MB_SETFOREGROUND, MB_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW,
     },
 };
 use winit::{
@@ -78,6 +80,8 @@ const CLOSE_PAUSE: Duration = Duration::from_millis(150);
 
 enum Event {
     Shoot,
+    /// Снимок через столько секунд.
+    Countdown(u64),
     OpenLauncher,
     OpenFolder,
     OpenSiteFolder,
@@ -123,8 +127,17 @@ struct Session {
     /// Закрыт клавишей Esc или правой кнопкой.
     dismissed: bool,
     ctrl: bool,
+    /// После закрытия начать отсчёт на столько секунд.
+    timer: Option<u64>,
     /// Что было под каждой пометкой, от первой к последней.
     patches: Vec<marks::Patch>,
+}
+
+/// Отсчёт до снимка. Плашка — окно оверлея, уменьшенное и без фокуса: открытые меню не закрываются.
+struct Countdown {
+    started: Instant,
+    total: f32,
+    size: [i32; 2],
 }
 
 struct App {
@@ -137,6 +150,9 @@ struct App {
     gl: Option<Gl>,
     panel: Option<Panel>,
     session: Option<Session>,
+    countdown: Option<Countdown>,
+    /// Прошлая область на рабочем столе: x, y, ширина, высота.
+    last: Option<(i32, i32, u32, u32)>,
     worker: Option<JoinHandle<()>>,
     hotkeys: Option<GlobalHotKeyManager>,
     /// Клавиша, которая работает сейчас: из настроек или запасная.
@@ -302,7 +318,9 @@ impl App {
         let quit = MenuItem::new("Выход", true, None);
         let share = MenuItem::new("Последний снимок — на сайт", true, None);
         let site = MenuItem::new("Снимки на сайте", true, None);
-        let menu = Menu::with_items(&[&shoot, &launcher, &folder]).map_err(|e| e.to_string())?;
+        let soon = MenuItem::new("Снимок через 3 секунды", true, None);
+        let later = MenuItem::new("Снимок через 5 секунд", true, None);
+        let menu = Menu::with_items(&[&shoot, &soon, &later, &launcher, &folder]).map_err(|e| e.to_string())?;
         if output::site_linked() {
             menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site]).map_err(|e| e.to_string())?;
         }
@@ -310,10 +328,15 @@ impl App {
         let (shoot, launcher, folder, quit) =
             (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
         let (share, site) = (share.into_id(), site.into_id());
+        let (soon, later) = (soon.into_id(), later.into_id());
         let p = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let event = if e.id == shoot {
                 Event::Shoot
+            } else if e.id == soon {
+                Event::Countdown(3)
+            } else if e.id == later {
+                Event::Countdown(5)
             } else if e.id == launcher {
                 Event::OpenLauncher
             } else if e.id == folder {
@@ -488,6 +511,9 @@ impl App {
 
     /// Возвращает лаунчер, спрятанный на время снимка.
     fn restore_panel(&mut self) {
+        if self.countdown.is_some() {
+            return; // снимок ещё впереди
+        }
         let Some(panel) = self.panel.as_mut().filter(|p| p.hidden) else { return };
         panel.hidden = false;
         panel.window.set_visible(true);
@@ -598,12 +624,7 @@ impl App {
                     panel.window.set_visible(false);
                     panel.hidden = true;
                 }
-                let p = self.proxy.clone();
-                thread::spawn(move || {
-                    unsafe { DwmFlush() };
-                    thread::sleep(CLOSE_PAUSE);
-                    let _ = p.send_event(Event::Shoot);
-                });
+                self.shoot_soon();
             }
             Some(Action::OpenGallery) => {
                 self.join_worker(); // последний снимок может ещё записываться
@@ -712,7 +733,7 @@ impl App {
     /// Новая версия уже на месте старой: переходим на неё, когда никому не помешаем.
     fn restart_if_idle(&mut self, el: &ActiveEventLoop) {
         let ready = matches!(self.update, update::State::Ready(_));
-        if ready && self.session.is_none() && self.panel.is_none() {
+        if ready && self.session.is_none() && self.countdown.is_none() && self.panel.is_none() {
             self.restart(el);
         }
     }
@@ -730,8 +751,72 @@ impl App {
         }
     }
 
+    /// Снимает, когда только что спрятанное окно точно исчезнет с экрана.
+    fn shoot_soon(&self) {
+        let p = self.proxy.clone();
+        thread::spawn(move || {
+            unsafe { DwmFlush() };
+            thread::sleep(CLOSE_PAUSE);
+            let _ = p.send_event(Event::Shoot);
+        });
+    }
+
+    fn start_countdown(&mut self, seconds: u64) {
+        let (Some(gl), None, None) = (&self.gl, &self.session, &self.countdown) else { return };
+        let Some((_, m)) = capture::monitor_under_cursor() else { return };
+        let u = (m.bottom - m.top) as f32 / 1080.0;
+        let [w, h, skew] = scene::TIMER.map(|v| (v * u).round() as i32);
+        let gap = (28.0 * u) as i32;
+        let window = hwnd(&gl.window);
+        cloak(&gl.window, true);
+        let corner = |x, y| POINT { x, y };
+        let shape = [corner(skew, 0), corner(w, 0), corner(w - skew, h), corner(0, h)];
+        unsafe { SetWindowRgn(window, CreatePolygonRgn(shape.as_ptr(), 4, WINDING), 0) };
+        // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
+        for _ in 0..2 {
+            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            unsafe { SetWindowPos(window, HWND_TOPMOST, m.right - w - gap, m.top + gap, w, h + EXTRA_ROWS, flags) };
+        }
+        self.countdown = Some(Countdown { started: Instant::now(), total: seconds as f32, size: [w, h] });
+        self.draw_countdown();
+        if let Some(gl) = &self.gl {
+            gl.gfx.finish();
+            cloak(&gl.window, false);
+        }
+    }
+
+    fn draw_countdown(&mut self) {
+        let (Some(gl), Some(c)) = (&mut self.gl, &self.countdown) else { return };
+        let left = c.total - c.started.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            self.stop_countdown();
+            return self.shoot_soon();
+        }
+        Gl::target(&gl.context, &gl.surface);
+        gl.gfx.begin();
+        gl.gfx.look = self.settings.style.look();
+        let [w, h] = c.size;
+        gl.gfx.view([0, EXTRA_ROWS, w, h], [w as f32, h as f32], [0.0; 2]);
+        scene::draw_countdown(&mut gl.gfx, w as f32, h as f32, left, c.total);
+        gl.gfx.flush();
+        let _ = gl.surface.swap_buffers(&gl.context);
+        gl.window.request_redraw();
+    }
+
+    fn stop_countdown(&mut self) {
+        let (Some(gl), Some(_)) = (&self.gl, self.countdown.take()) else { return };
+        cloak(&gl.window, true);
+        let flags = SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+        unsafe { SetWindowPos(hwnd(&gl.window), HWND_TOPMOST, 0, 0, 0, 0, flags) };
+    }
+
     fn shoot(&mut self) -> Result<(), String> {
         if self.session.is_some() {
+            return Ok(());
+        }
+        if self.countdown.is_some() {
+            self.stop_countdown(); // ждать передумали
+            self.shoot_soon();
             return Ok(());
         }
         let Some(gl) = &self.gl else { return Ok(()) };
@@ -748,20 +833,33 @@ impl App {
         if many {
             hint += "   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ";
         }
-        self.open(shot, windows, panes, hint + "   /   SHIFT — ТОЧНО   /   1, 2, 3, 4 — ПОМЕТКИ   /   ESC — ОТМЕНА");
+        hint += "   /   SHIFT — ТОЧНО   /   1, 2, 3, 4 — ПОМЕТКИ";
+        self.open(shot, windows, panes, hint);
         Ok(())
     }
 
-    fn open(&mut self, shot: Shot, windows: apps::Windows, panes: Vec<Pane>, hint: String) {
+    fn open(&mut self, shot: Shot, windows: apps::Windows, panes: Vec<Pane>, mut hint: String) {
         let Some(gl) = &mut self.gl else { return };
         let (cx, cy) = capture::cursor();
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
-        let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
+        // Прошлая область — на том же месте рабочего стола.
+        let last = self.last.and_then(|(x, y, w, h)| {
+            let at = |v: i32, from: i32| u32::try_from(v - from).ok();
+            Some(capture::Rect { x: at(x, shot.x)?, y: at(y, shot.y)?, w, h })
+        });
+        let free = |key| self.active != Some(HotKey::new(None, key));
+        let mut overlay = Overlay::new(shot.screens.clone(), mouse, String::new(), self.settings.style);
+        if last.is_some_and(|r| overlay.remember(r)) && free(Code::KeyR) {
+            hint += "   /   R — ПРОШЛАЯ ОБЛАСТЬ";
+        }
+        if free(Code::KeyT) {
+            hint += "   /   T — ТАЙМЕР";
+        }
+        overlay.set_hint(hint + "   /   ESC — ОТМЕНА");
         overlay.attach(panes);
         overlay.precise = pressed(VK_SHIFT); // могли зажать до открытия
         // Клавишу S саму по себе могли назначить для снимка: тогда до оверлея она не дойдёт.
-        let taken = self.active == Some(HotKey::new(None, Code::KeyS));
-        if output::site_linked() && !taken {
+        if output::site_linked() && free(Code::KeyS) {
             overlay.allow_site();
         }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
@@ -774,7 +872,7 @@ impl App {
             place(&gl.window, &shot);
         }
         hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, ctrl: pressed(VK_CONTROL), patches: Vec::new() });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, patches: Vec::new() });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -784,6 +882,9 @@ impl App {
     }
 
     fn draw(&mut self) {
+        if self.countdown.is_some() {
+            return self.draw_countdown();
+        }
         let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
         let now = Instant::now();
         // Подвисший кадр не должен «съедать» анимацию.
@@ -817,6 +918,7 @@ impl App {
             }
             gl.window.set_visible(false);
             let screen = s.overlay.screen();
+            let timer = s.timer;
             self.session = None;
             hook::block_win(false);
             if let Some(panel) = &mut self.panel {
@@ -828,6 +930,9 @@ impl App {
                 gl.gfx.drop_shot();
             }
             let _ = self.proxy.send_event(Event::Idle);
+            if let Some(seconds) = timer {
+                self.start_countdown(seconds);
+            }
         }
     }
 
@@ -854,7 +959,19 @@ impl App {
     }
 
     fn deliver(&mut self, rect: capture::Rect) {
-        let Some(s) = &self.session else { return };
+        let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
+        if !s.overlay.is_whole(rect) {
+            self.last = Some((s.shot.x + rect.x as i32, s.shot.y + rect.y as i32, rect.w, rect.h));
+        }
+        // Закрытое окно переснимается без того, что на нём лежит. С пометками — нет: пока их ставили,
+        // в окне могло всё сдвинуться, и размытие оказалось бы не на том месте.
+        if let Some(id) = s.overlay.covered.filter(|_| s.patches.is_empty()) {
+            if let Some((picture, x, y)) = s.windows.shoot(id) {
+                s.patches.push(marks::Patch { rect, bgra: marks::copy(&s.shot, rect) });
+                s.shot.paste(&picture, (x - s.shot.x) as i64, (y - s.shot.y) as i64, rect);
+                gl.gfx.patch_shot(&marks::copy(&s.shot, rect), rect.x, rect.y, rect.w, rect.h);
+            }
+        }
         let rgba = s.shot.crop_rgba(rect);
         let [x, y] = rect.center();
         let app = s.overlay.picked.clone();
@@ -977,6 +1094,7 @@ impl ApplicationHandler<Event> for App {
                     error(&format!("Снимок не получился: {e}"));
                 }
             }
+            Event::Countdown(seconds) => self.start_countdown(seconds),
             Event::OpenLauncher => {
                 if let Err(e) = self.open_panel(el) {
                     error(&format!("Лаунчер не открылся: {e}"));
@@ -1045,6 +1163,11 @@ impl ApplicationHandler<Event> for App {
         if let WindowEvent::RedrawRequested = event {
             return self.draw();
         }
+        // Щелчок по плашке отсчёта отменяет его.
+        if let (Some(_), WindowEvent::MouseInput { state: ElementState::Pressed, .. }) = (&self.countdown, &event) {
+            self.stop_countdown();
+            let _ = self.proxy.send_event(Event::Idle);
+        }
         let Some(s) = &mut self.session else { return };
         let mut taken = None;
         let mut undo = false;
@@ -1111,6 +1234,11 @@ impl ApplicationHandler<Event> for App {
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     Key::Named(NamedKey::Tab) => s.overlay.jump(1),
+                    _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyR) => taken = s.overlay.repeat(),
+                    _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyT) && s.overlay.selecting() => {
+                        s.timer = Some(if s.overlay.precise { 5 } else { 3 });
+                        s.overlay.cancel();
+                    }
                     // По месту на клавиатуре: в русской раскладке это «Ы».
                     _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyS) => s.overlay.toggle_site(),
                     _ => {}
@@ -1203,6 +1331,8 @@ fn main() {
         gl: None,
         panel: None,
         session: None,
+        countdown: None,
+        last: None,
         worker: None,
         hotkeys: None,
         active: None,

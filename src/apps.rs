@@ -1,5 +1,5 @@
 //! Какая программа видна в снятом месте: по ней называется папка со снимками.
-use crate::{capture::Rect, scene::Pane};
+use crate::{capture::Rect, scene::Pane, wgc::{self, Picture}};
 use std::{mem, path::Path};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
@@ -56,8 +56,23 @@ impl Windows {
         (0..all.len())
             .filter(|i| !is_desktop(self.list[*i].0))
             .filter_map(|i| all[i].filter(|r| in_sight(*r, &all[..i])).map(|r| (i, r)))
-            .map(|(i, rect)| Pane { rect, name: name(self.list[i].0) })
+            .map(|(i, rect)| Pane { rect, name: name(self.list[i].0), id: i, covered: self.is_covered(i) })
             .collect()
+    }
+
+    /// Лежит ли на окне хоть краем другое.
+    fn is_covered(&self, i: usize) -> bool {
+        let r = self.list[i].1;
+        self.list[..i].iter().any(|(_, a)| a.left < r.right && a.right > r.left && a.top < r.bottom && a.bottom > r.top)
+    }
+
+    /// Снимает окно без тех, что на нём лежат, и говорит, где оно на рабочем столе.
+    pub fn shoot(&self, id: usize) -> Option<(Picture, i32, i32)> {
+        let (w, r) = self.list[id];
+        let p = wgc::window(w as isize)?;
+        // Размер не тот — окно успело измениться или снялось с полями: лучше оставить как видно.
+        let same = |a: u32, b: i32| (a as i32 - b).abs() <= 2;
+        (same(p.w, r.right - r.left) && same(p.h, r.bottom - r.top)).then_some((p, r.left, r.top))
     }
 
     /// Программа, чьё окно лежит сверху в этой точке рабочего стола.

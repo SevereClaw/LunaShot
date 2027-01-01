@@ -30,7 +30,7 @@ jobs:
           fi
 
       - name: Тесты
-        run: cargo test --release --locked
+        run: cargo test --release --locked -- --show-output
 
       - name: Сборка
         run: cargo build --release --locked

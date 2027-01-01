@@ -14,6 +14,8 @@ pub const CYAN: Color = [0.55, 0.94, 1.0, 1.0];
 pub const RED: Color = [0.93, 0.07, 0.25, 1.0];
 
 const OPEN: f32 = 0.42; // шторка при открытии
+/// Между частями подсказки.
+const BAR: &str = "   /   ";
 const GRIP: f32 = OPEN + 0.15; // когда рамка берётся за окно: шторка прошла, вода видна
 const SPARE: f32 = 0.7; // окно не больше такой доли монитора вода обтекает с самого начала
 const CANCEL: f32 = 0.22;
@@ -101,6 +103,9 @@ enum Phase {
 pub struct Pane {
     pub rect: Rect,
     pub name: String,
+    /// Номер окна в списке и закрывают ли его другие.
+    pub id: usize,
+    pub covered: bool,
 }
 
 /// Рамку держат мышью: какие края (лево, верх, право, низ), какой она была и откуда потянули.
@@ -128,6 +133,10 @@ pub struct Overlay {
     grip: Option<[f32; 4]>,
     /// Снято окно целиком: имя его программы.
     pub picked: Option<String>,
+    /// Снятое окно частью закрыто: его номер в списке окон.
+    pub covered: Option<usize>,
+    /// Область прошлого снимка.
+    last: Option<Rect>,
     hud: f32,
     /// Насколько плашка с датой ушла за край, для каждого монитора: 0 — на месте, 1 — не видна.
     aside: Vec<f32>,
@@ -163,6 +172,8 @@ impl Overlay {
             spared: None,
             grip: None,
             picked: None,
+            covered: None,
+            last: None,
             hud: 1.0,
             phase: Phase::Select,
             hint,
@@ -175,6 +186,10 @@ impl Overlay {
             hold: None,
             style,
         }
+    }
+
+    pub fn set_hint(&mut self, hint: String) {
+        self.hint = hint;
     }
 
     pub fn attach(&mut self, panes: Vec<Pane>) {
@@ -350,6 +365,7 @@ impl Overlay {
     fn take_pane(&mut self, i: usize) -> Rect {
         let pane = self.panes[i].clone();
         self.picked = Some(pane.name);
+        self.covered = pane.covered.then_some(pane.id);
         self.take(pane.rect)
     }
 
@@ -430,6 +446,30 @@ impl Overlay {
             return Some(self.take_pane(i));
         }
         self.take_whole(self.screen())
+    }
+
+    /// Запоминает прошлую область. `false` — на нынешние мониторы она не помещается.
+    pub fn remember(&mut self, r: Rect) -> bool {
+        let all = self.full();
+        let fits = r.x >= all.x && r.y >= all.y && r.x + r.w <= all.x + all.w && r.y + r.h <= all.y + all.h;
+        self.last = Some(r).filter(|_| fits);
+        fits
+    }
+
+    /// Снять прошлую область ещё раз, а с Shift — поставить там рамку.
+    pub fn repeat(&mut self) -> Option<Rect> {
+        let r = self.last.filter(|_| self.selecting() && self.tool.is_none() && self.hold.is_none())?;
+        self.drag = None;
+        if self.precise {
+            self.frame = Some(r);
+            return None;
+        }
+        Some(self.take(r))
+    }
+
+    /// Весь монитор или все сразу: повторять такое незачем, для них есть свои клавиши.
+    pub fn is_whole(&self, r: Rect) -> bool {
+        r == self.full() || self.screens.contains(&r)
     }
 
     /// Снять все мониторы сразу.
@@ -798,7 +838,6 @@ impl Overlay {
         let u = h / 1080.0;
         let k = out_back(span(self.now, 0.16, 0.38)) * hud;
         let a = clamp01(k * 1.2);
-        let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
         let title = match self.tool {
             Some(tool) => tool.title(),
             None if self.frame.is_some() => "ПОДГОНКА",
@@ -817,6 +856,17 @@ impl Overlay {
             None => self.hint.clone(),
             Some(on) => format!("{}   /   S — {}", self.hint, if on { "НЕ НА САЙТ" } else { "НА САЙТ" }),
         };
+        // Длинная подсказка — в две строки, иначе её не прочесть.
+        let parts: Vec<&str> = hint.split(BAR).collect();
+        let lines = if g.text_width(Face::Semi, 27.0, &hint) > 1000.0 {
+            let (a, b) = parts.split_at(parts.len().div_ceil(2));
+            vec![a.join(BAR), b.join(BAR)]
+        } else {
+            vec![hint]
+        };
+        let lift = (lines.len() - 1) as f32 * 46.0;
+        let low = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
+        let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - (40.0 + lift) * u, -7.0, u);
         let long = g.text_width(Face::Black, 100.0, title) + 190.0;
         if let Some(tool) = self.tool {
             self.draw_tools(g, xf, tool, a);
@@ -824,11 +874,13 @@ impl Overlay {
         g.slab(xf, -80.0, -150.0, long + 22.0, 116.0, 34.0, fade(AZURE, a));
         g.slab(xf, -80.0, -162.0, long, 116.0, 34.0, fade(INK, a));
         g.text(xf, 64.0, -69.0, Face::Black, 100.0, title, fade(WHITE, a));
-        // На узком мониторе подсказка мельче, но целиком.
-        let px = 27.0 * ((w / u - 130.0) / g.text_width(Face::Semi, 27.0, &hint)).min(1.0);
-        let tw = g.text_width(Face::Semi, px, &hint);
-        g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
-        g.text(xf, 66.0, -17.0 + px / 3.0, Face::Semi, px, &hint, fade(NAVY, a));
+        for (line, xf) in lines.iter().rev().zip([low, xf]) {
+            // На узком мониторе подсказка мельче, но целиком.
+            let px = 27.0 * ((w / u - 130.0) / g.text_width(Face::Semi, 27.0, line)).min(1.0);
+            let tw = g.text_width(Face::Semi, px, line);
+            g.slab(xf, -80.0, -38.0, tw + 180.0, 42.0, 12.0, fade(WHITE, a));
+            g.text(xf, 66.0, -17.0 + px / 3.0, Face::Semi, px, line, fade(NAVY, a));
+        }
     }
 
     /// Ряд пометок с их клавишами над подсказкой.
@@ -1060,6 +1112,28 @@ fn draw_card(g: &mut Gfx, s: &Taken, t: f32, leave: f32) {
 }
 
 /// Всплеск: 0 до `from`, скачок до 1 и плавный спад за `len`.
+/// Плашка отсчёта: размер на мониторе высотой 1080 и наклон боков.
+pub const TIMER: [f32; 3] = [430.0, 96.0, 26.0];
+
+/// Отсчёт до снимка на всё окно `w × h`. `left` — сколько секунд осталось из `total`.
+pub fn draw_countdown(g: &mut Gfx, w: f32, h: f32, left: f32, total: f32) {
+    let u = h / TIMER[1];
+    let skew = TIMER[2] * u;
+    let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+    let beat = left.fract(); // 1 — цифра только что сменилась
+    g.rect(0.0, 0.0, w, h, INK);
+    g.slab(id, w - 150.0 * u, 0.0, 200.0 * u, h, skew, AZURE);
+    g.slab(id, w - 150.0 * u, 0.0, 200.0 * u, h, skew, fade(WHITE, bump(beat, 0.85, 0.15)));
+    g.slab(id, w - 160.0 * u, 0.0, 10.0 * u, h, skew, WHITE);
+    g.text(id, 40.0 * u, 58.0 * u, Face::Black, 38.0 * u, "СНИМОК ЧЕРЕЗ", WHITE);
+    let n = left.ceil().max(1.0).to_string();
+    let px = (76.0 + 16.0 * bump(beat, 0.7, 0.3)) * u;
+    let tw = g.text_width(Face::Black, px, &n);
+    g.text(id, w - 68.0 * u - tw * 0.5, h * 0.5 + px * 0.34, Face::Black, px, &n, WHITE);
+    let long = w - 200.0 * u;
+    g.rect(40.0 * u, 74.0 * u, 40.0 * u + (long - 40.0 * u) * clamp01(left / total), 80.0 * u, CYAN);
+}
+
 fn bump(t: f32, from: f32, len: f32) -> f32 {
     if t < from { 0.0 } else { (1.0 - span(t, from, len)).powi(2) }
 }
@@ -1335,7 +1409,7 @@ mod tests {
     }
 
     fn with_windows() -> Overlay {
-        let pane = |name: &str, x, y, w, h| Pane { rect: Rect { x, y, w, h }, name: name.into() };
+        let pane = |name: &str, x, y, w, h| Pane { rect: Rect { x, y, w, h }, name: name.into(), id: 7, covered: name == "Игра" };
         let mut o = pair();
         o.attach(vec![pane("Chrome", 100, 100, 800, 600), pane("Игра", 0, 0, 1920, 1080), pane("Чат", 2000, 200, 500, 500)]);
         o
@@ -1349,6 +1423,7 @@ mod tests {
             o.press();
             assert_eq!(o.release().unwrap().w, w);
             assert_eq!(o.picked.as_deref(), name);
+            assert_eq!(o.covered, (name == Some("Игра")).then_some(7));
         }
         let mut o = with_windows();
         drag(&mut o, [200.0, 200.0], [300.0, 300.0]);
@@ -1504,6 +1579,23 @@ mod tests {
         assert!(matches!(o.phase, Phase::Cancel(_)));
         let status = Status { ok: false, title: String::new(), detail: String::new() };
         assert!(!o.set_status(status), "ошибку должен показать кто-то другой");
+    }
+
+    #[test]
+    fn last_area_is_taken_again() {
+        let area = Rect { x: 10, y: 20, w: 300, h: 200 };
+        assert_eq!(overlay().repeat(), None);
+        let mut o = overlay();
+        assert!(o.remember(area));
+        assert_eq!(o.repeat(), Some(area));
+        assert_eq!(o.repeat(), None, "снимок уже сделан");
+        let mut o = overlay();
+        o.remember(area);
+        o.precise = true;
+        assert_eq!(o.repeat(), None);
+        assert_eq!(o.frame, Some(area), "с Shift её можно подогнать");
+        assert!(!overlay().remember(Rect { x: 1900, ..area }), "монитор отключили");
+        assert!(pair().is_whole(TWO) && !pair().is_whole(area));
     }
 
     fn tune(o: &mut Overlay, a: [f32; 2], b: [f32; 2]) {
