@@ -15,6 +15,7 @@ pub const RED: Color = [0.93, 0.07, 0.25, 1.0];
 
 const OPEN: f32 = 0.42; // шторка при открытии
 const GRIP: f32 = OPEN + 0.15; // когда рамка берётся за окно: шторка прошла, вода видна
+const SPARE: f32 = 0.7; // окно не больше такой доли монитора вода обтекает с самого начала
 const CANCEL: f32 = 0.22;
 const BURST: f32 = 0.13; // трещины -> осколки
 const HOLD: f32 = 2.0; // когда начинать возврат
@@ -121,6 +122,8 @@ pub struct Overlay {
     panes: Vec<Pane>, // сверху вниз
     /// Окно, выбранное клавишей, и где тогда был курсор.
     locked: Option<(usize, [f32; 2])>,
+    /// Небольшое окно под курсором при открытии: вода заливает всё, кроме него.
+    spared: Option<usize>,
     /// Рамка на пути к окну: x0 y0 x1 y1.
     grip: Option<[f32; 4]>,
     /// Снято окно целиком: имя его программы.
@@ -157,6 +160,7 @@ impl Overlay {
             drag: None,
             panes: Vec::new(),
             locked: None,
+            spared: None,
             grip: None,
             picked: None,
             hud: 1.0,
@@ -175,6 +179,11 @@ impl Overlay {
 
     pub fn attach(&mut self, panes: Vec<Pane>) {
         self.panes = panes;
+        self.spared = self.aim().filter(|i| {
+            let r = self.panes[*i].rect;
+            let m = self.screens[self.home(r).0];
+            r.w as f32 * r.h as f32 <= SPARE * m.w as f32 * m.h as f32
+        });
     }
 
     /// Перепрыгнуть на следующее (`1`) или предыдущее (`-1`) окно.
@@ -195,6 +204,12 @@ impl Overlay {
     /// Окно, которое обхватит рамка: выбранное клавишей или верхнее под курсором.
     fn aim(&self) -> Option<usize> {
         self.held().or_else(|| self.panes.iter().position(|p| p.rect.has(self.mouse)))
+    }
+
+    /// Окно, которое рамка обхватывает сейчас. Пока экран открывается, это только
+    /// то, что обтекает вода, даже если мышь уже ушла: иначе его залило бы рывком.
+    fn gripped(&self) -> Option<usize> {
+        if self.now > GRIP { self.aim() } else { self.spared }
     }
 
     /// Начало выделения, если мышь уже потянули, а не просто нажали.
@@ -534,14 +549,14 @@ impl Overlay {
     fn chase(&mut self, dt: f32) {
         self.locked = self.locked.filter(|_| self.held().is_some()); // вернувшаяся мышь выбор не вернёт
         let free = matches!(self.phase, Phase::Select) && self.pulling().is_none() && self.tool.is_none()
-            && self.frame.is_none() && self.now > GRIP;
-        let goal = self.aim().filter(|_| free).map(|i| {
+            && self.frame.is_none();
+        let goal = self.gripped().filter(|_| free).map(|i| {
             let r = self.panes[i].rect;
             [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
         });
         self.grip = goal.map(|to| {
             let [x, y] = [0, 1].map(|i| self.mouse[i].clamp(to[i], to[i + 2]));
-            let from = self.grip.unwrap_or([x, y, x, y]);
+            let from = self.grip.unwrap_or(if self.now > GRIP { [x, y, x, y] } else { to });
             let k = 1.0 - (-dt * 16.0).exp();
             // Последний пиксель — сразу, чтобы рамка встала ровно по краю.
             std::array::from_fn(|i| if (to[i] - from[i]).abs() < 1.0 { to[i] } else { mix(from[i], to[i], k) })
@@ -665,10 +680,12 @@ impl Overlay {
                 g.rect(x - s, y - s, x + s, y + s, WHITE);
             }
         }
-        let pane = self.aim().filter(|_| rect.is_none() && grip.is_some()).map(|i| &self.panes[i]);
+        let pane = self.gripped().filter(|_| rect.is_none() && grip.is_some()).map(|i| &self.panes[i]);
+        // Вокруг окна, которое обтекает вода, рамка слетается вслед за шторкой.
+        let catch = if self.spared.is_some() { span(self.now, 0.16, 0.36) } else { 1.0 };
         if let Some(p) = pane {
             let whole = self.home(p.rect) == (self.screens.iter().position(|s| s == m).unwrap_or(0), true);
-            draw_grip(g, sel, whole.then_some([w, h]), self.now, u);
+            draw_grip(g, sel, whole.then_some([w, h]), self.now, u, catch);
         }
         // Подпись — на одном мониторе: где курсор или где само окно.
         let label = match (rect, pane) {
@@ -691,9 +708,11 @@ impl Overlay {
             }
             let ly = ly.clamp(8.0 * u, h - lh - 14.0 * u);
             let id = Xf::new(0.0, 0.0, 0.0, 1.0);
-            g.slab(id, lx + 7.0 * u, ly + 7.0 * u, lw, lh, 12.0 * u, INK);
-            g.slab(id, lx, ly, lw, lh, 12.0 * u, WHITE);
-            g.text(id, lx + 26.0 * u, ly + 35.0 * u, Face::Black, px, &label, NAVY);
+            let a = if pane.is_some() { clamp01(catch * 2.0 - 1.0) } else { 1.0 };
+            let lx = lx - (1.0 - out_cubic(a)) * 60.0 * u;
+            g.slab(id, lx + 7.0 * u, ly + 7.0 * u, lw, lh, 12.0 * u, fade(INK, a));
+            g.slab(id, lx, ly, lw, lh, 12.0 * u, fade(WHITE, a));
+            g.text(id, lx + 26.0 * u, ly + 35.0 * u, Face::Black, px, &label, fade(NAVY, a));
         }
         if rect.is_none() && hud > 0.01 {
             let k = out_cubic(span(self.now, 0.12, 0.3)) * hud;
@@ -920,23 +939,26 @@ impl Overlay {
 }
 
 /// Рамка вокруг окна: белая линия и четыре уголка, которые слегка дышат.
+/// `catch` — насколько рамка уже слетелась: от 0 до 1.
 /// `screen` — размер монитора, если окно целиком на нём: тогда рамка не уходит за его край.
-fn draw_grip(g: &mut Gfx, sel: [f32; 4], screen: Option<[f32; 2]>, now: f32, u: f32) {
+fn draw_grip(g: &mut Gfx, sel: [f32; 4], screen: Option<[f32; 2]>, now: f32, u: f32, catch: f32) {
+    let far = (1.0 - out_back(catch)) * 110.0 * u;
+    let (white, azure) = (fade(WHITE, catch * 2.0), fade(AZURE, catch * 2.0));
     let b = (3.0 * u).round().max(2.0);
     let o = (9.0 + 3.0 * (now * 5.0).sin()) * u;
-    let [mut x0, mut y0, mut x1, mut y1] = sel;
+    let [mut x0, mut y0, mut x1, mut y1] = [sel[0] - far, sel[1] - far, sel[2] + far, sel[3] + far];
     if let Some([w, h]) = screen {
         let gap = 13.0 * u;
         (x0, y0, x1, y1) = (x0.max(gap), y0.max(gap), x1.min(w - gap), y1.min(h - gap));
     }
-    g.rect(x0 - b, y0 - b, x1 + b, y0, WHITE);
-    g.rect(x0 - b, y1, x1 + b, y1 + b, WHITE);
-    g.rect(x0 - b, y0, x0, y1, WHITE);
-    g.rect(x1, y0, x1 + b, y1, WHITE);
+    g.rect(x0 - b, y0 - b, x1 + b, y0, white);
+    g.rect(x0 - b, y1, x1 + b, y1 + b, white);
+    g.rect(x0 - b, y0, x0, y1, white);
+    g.rect(x1, y0, x1 + b, y1, white);
     let (l, t) = (44.0 * u, 8.0 * u);
     for (x, y, sx, sy) in [(x0 - o, y0 - o, 1.0, 1.0), (x1 + o, y0 - o, -1.0, 1.0), (x1 + o, y1 + o, -1.0, -1.0), (x0 - o, y1 + o, 1.0, -1.0)] {
-        g.solid([[x, y], [x + l * sx * 1.5, y], [x + (l * 1.5 - t) * sx, y + t * sy], [x, y + t * sy]], AZURE);
-        g.solid([[x, y], [x + t * sx, y], [x + t * sx, y + (l - t) * sy], [x, y + l * sy]], AZURE);
+        g.solid([[x, y], [x + l * sx * 1.5, y], [x + (l * 1.5 - t) * sx, y + t * sy], [x, y + t * sy]], azure);
+        g.solid([[x, y], [x + t * sx, y], [x + t * sx, y + (l - t) * sy], [x, y + l * sy]], azure);
     }
 }
 
@@ -1355,6 +1377,31 @@ mod tests {
         o.mouse = [200.0, 200.0];
         assert_eq!(o.aim(), Some(0));
         overlay().jump(1); // окон нет совсем
+    }
+
+    #[test]
+    fn water_flows_around_a_small_window_from_the_start() {
+        let panes = with_windows().panes;
+        let open = |at| {
+            let mut o = pair();
+            o.mouse = at;
+            o.attach(panes.clone());
+            o.chase(0.016);
+            o
+        };
+        let mut o = open([200.0, 200.0]);
+        assert_eq!(o.grip, Some([100.0, 100.0, 900.0, 700.0]), "ровно по окну с первого кадра");
+        o.mouse = [2100.0, 300.0];
+        o.chase(0.016);
+        assert_eq!(o.grip, Some([100.0, 100.0, 900.0, 700.0]), "мышь ушла, а окно не заливает");
+        assert_eq!(o.aim(), Some(2), "но щелчок уже берёт новое");
+        o.now = 1.0;
+        for _ in 0..120 {
+            o.chase(0.016);
+        }
+        assert_eq!(o.grip, Some([2000.0, 200.0, 2500.0, 700.0]));
+        assert_eq!(open([1500.0, 900.0]).grip, None, "окно во весь экран ждёт шторку");
+        assert_eq!(open([2900.0, 900.0]).grip, None);
     }
 
     #[test]

@@ -32,12 +32,13 @@ vec4 bands(float d) {
 }
 
 vec3 selecting(vec3 shot) {
+    // Раньше шторки: она проходит под выбранным, не задевая его.
+    if (v_px.x >= u_sel.x && v_px.y >= u_sel.y && v_px.x < u_sel.z && v_px.y < u_sel.w)
+        return shot;
     float d = edge();
     vec4 b = bands(d);
     if (b.a > 0.0) return tinted(b.rgb);
     if (d > 0.0) return shot;
-    if (v_px.x >= u_sel.x && v_px.y >= u_sel.y && v_px.x < u_sel.z && v_px.y < u_sel.w)
-        return shot;
     vec2 p = v_px / (190.0 * unit());
     vec3 c = tone(shot) * 0.86;
     c += tinted(vec3(0.10, 0.42, 0.75)) * caustic(p, u_time * 0.8) * 0.42 * u_water;
