@@ -5,6 +5,7 @@ uniform vec2 u_from;      // точка снимка в начале коорд�
 uniform float u_time;
 uniform int u_mode;      // 0 выбор области, 1 водная сцена, 2 шторка возврата
 uniform float u_wipe;    // 0..1
+uniform float u_clear;   // 0..1, задний край волны внутри выбранного
 uniform vec4 u_sel;      // x0 y0 x1 y1
 uniform vec3 u_ripple;   // центр и время от удара
 uniform float u_water;   // яркость бликов
@@ -14,11 +15,11 @@ uniform sampler2D u_shot;
 float unit() { return u_res.y / 1080.0; }
 
 // Расстояние до наклонной кромки шторки: < 0 уже пройдено.
-float edge() {
+float edge(float wipe) {
     float skew = 0.42 * u_res.y;
     float x = v_px.x + (v_px.y / u_res.y) * skew;
     float span = u_res.x + skew + 520.0 * unit();
-    return x - (u_wipe * span - 260.0 * unit());
+    return x - (wipe * span - 260.0 * unit());
 }
 vec3 tinted(vec3 c) { return clamp(u_tint * c, 0.0, 1.0); }
 // Цветные полосы у кромки. a = 0 там, где полос нет.
@@ -32,10 +33,14 @@ vec4 bands(float d) {
 }
 
 vec3 selecting(vec3 shot) {
-    // Раньше шторки: она проходит под выбранным, не задевая его.
-    if (v_px.x >= u_sel.x && v_px.y >= u_sel.y && v_px.x < u_sel.z && v_px.y < u_sel.w)
-        return shot;
-    float d = edge();
+    // Выбранное шторка обходит, а по окну во весь экран прокатывается волной и сходит с него.
+    if (v_px.x >= u_sel.x && v_px.y >= u_sel.y && v_px.x < u_sel.z && v_px.y < u_sel.w) {
+        float back = edge(u_clear);
+        if (u_clear >= 1.0 || back <= 0.0) return shot;
+        vec4 tail = bands(back);
+        if (tail.a > 0.0) return tinted(tail.rgb);
+    }
+    float d = edge(u_wipe);
     vec4 b = bands(d);
     if (b.a > 0.0) return tinted(b.rgb);
     if (d > 0.0) return shot;
@@ -92,7 +97,7 @@ void main() {
     if (u_mode == 0) o = vec4(selecting(shot), 1.0);
     else if (u_mode == 1) o = vec4(ocean(), 1.0);
     else {
-        float d = edge();
+        float d = edge(u_wipe);
         vec4 b = bands(d);
         if (b.a > 0.0) o = vec4(tinted(b.rgb), 1.0);
         else if (d <= 0.0) o = vec4(shot, 1.0);

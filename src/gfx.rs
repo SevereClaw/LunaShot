@@ -90,6 +90,8 @@ pub struct ScreenPass {
     pub mode: i32,
     pub time: f32,
     pub wipe: f32,
+    /// Докуда волна уже сошла с выбранного: 0..1.
+    pub clear: f32,
     pub sel: [f32; 4],
     pub ripple: [f32; 3],
 }
@@ -348,6 +350,7 @@ impl Gfx {
             gl.uniform_1_f32(u("u_time").as_ref(), p.time);
             gl.uniform_1_i32(u("u_mode").as_ref(), p.mode);
             gl.uniform_1_f32(u("u_wipe").as_ref(), p.wipe);
+            gl.uniform_1_f32(u("u_clear").as_ref(), p.clear);
             gl.uniform_4_f32_slice(u("u_sel").as_ref(), &p.sel);
             gl.uniform_3_f32_slice(u("u_ripple").as_ref(), &p.ripple);
             self.set_look(self.screen);

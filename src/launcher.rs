@@ -487,7 +487,7 @@ impl Launcher {
         g.view([0, 0, window[0], window[1]], [SIZE[0] + mx * 2.0, SIZE[1] + my * 2.0], [0.0; 2]);
         g.shift = f.margin;
         g.look = s.style.look();
-        g.screen_pass(ScreenPass { mode: 1, time: self.now, wipe: 0.0, sel: [0.0; 4], ripple: [0.0, 0.0, 100.0] });
+        g.screen_pass(ScreenPass { mode: 1, time: self.now, wipe: 0.0, clear: 1.0, sel: [0.0; 4], ripple: [0.0, 0.0, 100.0] });
 
         if let Some(gallery) = &mut self.gallery {
             gallery.draw(g, dt, SIZE, f.margin, self.note.as_deref());

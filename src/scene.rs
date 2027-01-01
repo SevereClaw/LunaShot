@@ -17,6 +17,7 @@ const OPEN: f32 = 0.42; // шторка при открытии
 /// Между частями подсказки.
 const BAR: &str = "   /   ";
 const GRIP: f32 = OPEN + 0.15; // когда рамка берётся за окно: шторка прошла, вода видна
+const WAVE: (f32, f32) = (0.17, 0.5); // когда волна сходит с окна во весь экран и за сколько
 const SPARE: f32 = 0.7; // окно не больше такой доли монитора вода обтекает с самого начала
 const CANCEL: f32 = 0.22;
 pub const BURST: f32 = 0.13; // трещины -> осколки
@@ -127,8 +128,9 @@ pub struct Overlay {
     panes: Vec<Pane>, // сверху вниз
     /// Окно, выбранное клавишей, и где тогда был курсор.
     locked: Option<(usize, [f32; 2])>,
-    /// Небольшое окно под курсором при открытии: вода заливает всё, кроме него.
+    /// Окно под курсором при открытии. Небольшое вода обтекает, по большому прокатывается волной.
     spared: Option<usize>,
+    large: bool,
     /// Рамка на пути к окну: x0 y0 x1 y1.
     grip: Option<[f32; 4]>,
     /// Снято окно целиком: имя его программы.
@@ -170,6 +172,7 @@ impl Overlay {
             panes: Vec::new(),
             locked: None,
             spared: None,
+            large: false,
             grip: None,
             picked: None,
             covered: None,
@@ -194,10 +197,11 @@ impl Overlay {
 
     pub fn attach(&mut self, panes: Vec<Pane>) {
         self.panes = panes;
-        self.spared = self.aim().filter(|i| {
-            let r = self.panes[*i].rect;
+        self.spared = self.aim();
+        self.large = self.spared.is_some_and(|i| {
+            let r = self.panes[i].rect;
             let m = self.screens[self.home(r).0];
-            r.w as f32 * r.h as f32 <= SPARE * m.w as f32 * m.h as f32
+            r.w as f32 * r.h as f32 > SPARE * m.w as f32 * m.h as f32
         });
     }
 
@@ -222,9 +226,14 @@ impl Overlay {
     }
 
     /// Окно, которое рамка обхватывает сейчас. Пока экран открывается, это только
-    /// то, что обтекает вода, даже если мышь уже ушла: иначе его залило бы рывком.
+    /// то, с которого начали, даже если мышь уже ушла: иначе его залило бы рывком.
     fn gripped(&self) -> Option<usize> {
-        if self.now > GRIP { self.aim() } else { self.spared }
+        if self.now > self.settled() { self.aim() } else { self.spared }
+    }
+
+    /// Когда открытие закончилось и рамка ходит за курсором.
+    fn settled(&self) -> f32 {
+        if self.large { WAVE.0 + WAVE.1 } else { GRIP }
     }
 
     /// Начало выделения, если мышь уже потянули, а не просто нажали.
@@ -686,7 +695,10 @@ impl Overlay {
         // Пометки рисуют на снимке, каким он и будет, без воды.
         let canvas = self.tool.map(|_| [0.0, 0.0, w, h]);
         let sel = canvas.or(rect.map(|r| local(r, *m))).or(grip).unwrap_or([0.0; 4]);
-        g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, sel, ripple: [0.0; 3] });
+        // Своё выделение и пометки волна не трогает: на них уже смотрят.
+        let waved = self.large && rect.is_none() && canvas.is_none();
+        let clear = if waved { in_out(span(self.now, WAVE.0, WAVE.1)) } else { 1.0 };
+        g.screen_pass(ScreenPass { mode: 0, time: self.now, wipe, clear, sel, ripple: [0.0; 3] });
         // Надписи — под рамкой: подпись окна должна читаться всегда.
         if hud > 0.01 {
             let i = self.screens.iter().position(|s| s == m).unwrap_or(0);
@@ -727,10 +739,15 @@ impl Overlay {
         }
         let pane = self.gripped().filter(|_| rect.is_none() && grip.is_some()).map(|i| &self.panes[i]);
         // Вокруг окна, которое обтекает вода, рамка слетается вслед за шторкой.
-        let catch = if self.spared.is_some() { span(self.now, 0.16, 0.36) } else { 1.0 };
+        // А изнутри большого — расходится к краям, когда волна уже сходит.
+        let catch = match self.spared {
+            None => 1.0,
+            Some(_) if self.large => span(self.now, WAVE.0 + 0.2, 0.42),
+            Some(_) => span(self.now, 0.16, 0.36),
+        };
         if let Some(p) = pane {
             let whole = self.home(p.rect) == (self.screens.iter().position(|s| s == m).unwrap_or(0), true);
-            draw_grip(g, sel, whole.then_some([w, h]), self.now, u, catch);
+            draw_grip(g, sel, whole.then_some([w, h]), self.now, u, catch, self.large);
         }
         // Подпись — на одном мониторе: где курсор или где само окно.
         let label = match (rect, pane) {
@@ -961,6 +978,7 @@ impl Overlay {
             mode: 1,
             time: self.now,
             wipe: 0.0,
+            clear: 1.0,
             sel: [0.0; 4],
             ripple: [c[0], c[1], (t - BURST).max(0.0)],
         });
@@ -977,6 +995,7 @@ impl Overlay {
                 mode: 2,
                 time: self.now,
                 wipe: exit,
+                clear: 1.0,
                 sel: [0.0; 4],
                 ripple: [0.0; 3],
             });
@@ -996,10 +1015,10 @@ impl Overlay {
 }
 
 /// Рамка вокруг окна: белая линия и четыре уголка, которые слегка дышат.
-/// `catch` — насколько рамка уже слетелась: от 0 до 1.
+/// `catch` — насколько рамка уже слетелась: от 0 до 1; `inside` — слетается она изнутри.
 /// `screen` — размер монитора, если окно целиком на нём: тогда рамка не уходит за его край.
-fn draw_grip(g: &mut Gfx, sel: [f32; 4], screen: Option<[f32; 2]>, now: f32, u: f32, catch: f32) {
-    let far = (1.0 - out_back(catch)) * 110.0 * u;
+fn draw_grip(g: &mut Gfx, sel: [f32; 4], screen: Option<[f32; 2]>, now: f32, u: f32, catch: f32, inside: bool) {
+    let far = (1.0 - out_back(catch)) * if inside { -190.0 } else { 110.0 } * u;
     let (white, azure) = (fade(WHITE, catch * 2.0), fade(AZURE, catch * 2.0));
     let b = (3.0 * u).round().max(2.0);
     let o = (9.0 + 3.0 * (now * 5.0).sin()) * u;
@@ -1460,6 +1479,27 @@ mod tests {
     }
 
     #[test]
+    fn wave_rolls_over_a_large_window() {
+        let panes = with_windows().panes;
+        let mut o = pair();
+        o.mouse = [1500.0, 900.0];
+        o.attach(panes);
+        o.chase(0.016);
+        let whole = Some([0.0, 0.0, 1920.0, 1080.0]);
+        assert!(o.large);
+        assert_eq!(o.grip, whole, "волна идёт по всему окну с первого кадра");
+        o.mouse = [200.0, 200.0];
+        o.now = GRIP + 0.01;
+        o.chase(0.016);
+        assert_eq!(o.grip, whole, "пока волна не сошла, рамка не уходит");
+        o.now = o.settled() + 0.01;
+        for _ in 0..120 {
+            o.chase(0.016);
+        }
+        assert_eq!(o.grip, Some([100.0, 100.0, 900.0, 700.0]));
+    }
+
+    #[test]
     fn water_flows_around_a_small_window_from_the_start() {
         let panes = with_windows().panes;
         let open = |at| {
@@ -1480,13 +1520,14 @@ mod tests {
             o.chase(0.016);
         }
         assert_eq!(o.grip, Some([2000.0, 200.0, 2500.0, 700.0]));
-        assert_eq!(open([1500.0, 900.0]).grip, None, "окно во весь экран ждёт шторку");
         assert_eq!(open([2900.0, 900.0]).grip, None);
     }
 
     #[test]
     fn frame_reaches_the_window_exactly() {
-        let mut o = with_windows();
+        let mut o = pair();
+        o.mouse = [2900.0, 900.0]; // открыли над пустым местом
+        o.attach(with_windows().panes);
         o.mouse = [200.0, 200.0];
         o.chase(0.016);
         assert_eq!(o.grip, None, "экран ещё открывается");
