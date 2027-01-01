@@ -4,6 +4,7 @@ use crate::gfx::{fade, Color, Face, Fill, Gfx, Look, ScreenPass, Xf};
 use crate::marks::{Mark, Shape, Tool};
 use crate::settings::Style;
 use chrono::{Datelike, Local, Utc};
+use winit::window::CursorIcon;
 
 pub const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
 pub const INK: Color = [0.008, 0.024, 0.11, 1.0];
@@ -21,6 +22,8 @@ const RESULT_LIMIT: f32 = 15.0; // дольше сохранение не ждё
 const CLICK_SLOP: f32 = 5.0;
 const DATE: f32 = 0.66; // размер плашки с датой
 const ASIDE: f32 = 0.3; // за сколько она уходит из-под курсора
+const GRAB: f32 = 10.0; // с какого расстояния берётся край рамки
+const LOUPE: (i32, i32) = (10, 6); // пикселей в лупе в каждую сторону от среднего
 const UNLOCK: f32 = 12.0; // на сколько повести мышь, чтобы отпустить окно, выбранное клавишей
 
 pub fn clamp01(x: f32) -> f32 {
@@ -98,6 +101,16 @@ pub struct Pane {
     pub name: String,
 }
 
+/// Рамку держат мышью: какие края (лево, верх, право, низ), какой она была и откуда потянули.
+#[derive(Clone, Copy)]
+struct Hold {
+    edges: [bool; 4],
+    was: Rect,
+    from: [f32; 2],
+}
+
+const WHOLE: [bool; 4] = [true; 4];
+
 /// Координаты — пиксели общего снимка, на котором могут быть несколько мониторов.
 pub struct Overlay {
     screens: Vec<Rect>,
@@ -124,6 +137,11 @@ pub struct Overlay {
     typing: Option<([f32; 2], String)>,
     /// Готовые пометки, ещё не впечатанные в снимок.
     marks: Vec<Mark>,
+    /// Зажат Shift: видна лупа, а выбранное не снимается сразу, а остаётся на подгонку.
+    pub precise: bool,
+    /// Рамка, которую подгоняют.
+    frame: Option<Rect>,
+    hold: Option<Hold>,
     pub style: Style,
 }
 
@@ -147,6 +165,9 @@ impl Overlay {
             tool: None,
             typing: None,
             marks: Vec::new(),
+            precise: false,
+            frame: None,
+            hold: None,
             style,
         }
     }
@@ -158,7 +179,7 @@ impl Overlay {
     /// Перепрыгнуть на следующее (`1`) или предыдущее (`-1`) окно.
     pub fn jump(&mut self, step: isize) {
         let n = self.panes.len() as isize;
-        if n == 0 || self.drag.is_some() || self.tool.is_some() || !matches!(self.phase, Phase::Select) {
+        if n == 0 || self.drag.is_some() || self.tool.is_some() || self.frame.is_some() || !matches!(self.phase, Phase::Select) {
             return;
         }
         let from = self.aim().map_or(if step > 0 { -1 } else { n }, |i| i as isize);
@@ -182,7 +203,7 @@ impl Overlay {
 
     /// Выбирает пометку; та же клавиша ещё раз возвращает к выбору области.
     pub fn pick_tool(&mut self, tool: Tool) {
-        if matches!(self.phase, Phase::Select) && self.drag.is_none() {
+        if matches!(self.phase, Phase::Select) && self.drag.is_none() && self.hold.is_none() {
             self.finish_text();
             self.tool = if self.tool == Some(tool) { None } else { Some(tool) };
         }
@@ -232,6 +253,72 @@ impl Overlay {
         m.h as f32 / 1080.0
     }
 
+    /// Рамка на подгонке, с учётом того, куда её уже утянули.
+    fn framed(&self) -> Option<Rect> {
+        Some(match self.hold {
+            Some(h) => self.moved(h.was, h.edges, [0, 1].map(|i| (self.mouse[i] - h.from[i]).round() as i64)),
+            None => self.frame?,
+        })
+    }
+
+    /// Двигает края рамки, не выпуская её за снимок и не выворачивая.
+    fn moved(&self, r: Rect, edges: [bool; 4], by: [i64; 2]) -> Rect {
+        let all = self.full();
+        let axis = |at: u32, len: u32, start: u32, room: u32, near: bool, far: bool, by: i64| {
+            let (mut a, mut b) = (at as i64, (at + len) as i64);
+            let (min, max) = (start as i64, (start + room) as i64);
+            if near && far {
+                let by = by.clamp(min - a, max - b);
+                (a, b) = (a + by, b + by);
+            } else if near {
+                a = (a + by).clamp(min, b - 1);
+            } else if far {
+                b = (b + by).clamp(a + 1, max);
+            }
+            (a as u32, (b - a) as u32)
+        };
+        let (x, w) = axis(r.x, r.w, all.x, all.w, edges[0], edges[2], by[0]);
+        let (y, h) = axis(r.y, r.h, all.y, all.h, edges[1], edges[3], by[1]);
+        Rect { x, y, w, h }
+    }
+
+    /// Какие края рамки под курсором; внутри неё — все сразу.
+    fn edges(&self) -> Option<[bool; 4]> {
+        let r = self.frame?;
+        let g = GRAB * self.unit(self.mouse).max(1.0);
+        let axis = |v: f32, at: u32, len: u32| {
+            let (a, b) = ((v - at as f32).abs(), (v - (at + len) as f32).abs());
+            (v >= at as f32 - g && v <= (at + len) as f32 + g).then_some((a <= g && a <= b, b <= g && b < a))
+        };
+        let (left, right) = axis(self.mouse[0], r.x, r.w)?;
+        let (top, bottom) = axis(self.mouse[1], r.y, r.h)?;
+        let edges = [left, top, right, bottom];
+        Some(if edges.contains(&true) { edges } else { WHOLE })
+    }
+
+    /// Стрелки: двигают рамку, а с `size` — её правый нижний угол. `false` — рамки нет.
+    pub fn nudge(&mut self, by: [i64; 2], size: bool) -> bool {
+        let Some(r) = self.frame.filter(|_| self.tool.is_none() && self.hold.is_none() && self.drag.is_none()) else {
+            return false;
+        };
+        self.frame = Some(self.moved(r, if size { [false, false, true, true] } else { WHOLE }, by));
+        true
+    }
+
+    pub fn cursor(&self) -> CursorIcon {
+        if self.tool.is_some() {
+            return CursorIcon::Crosshair;
+        }
+        match self.hold.map(|h| h.edges).or_else(|| self.edges()) {
+            None => CursorIcon::Crosshair,
+            Some(WHOLE) => CursorIcon::Move,
+            Some([true, true, ..] | [_, _, true, true]) => CursorIcon::NwseResize,
+            Some([true, _, _, true] | [_, true, true, _]) => CursorIcon::NeswResize,
+            Some([true, ..] | [_, _, true, _]) => CursorIcon::EwResize,
+            Some(_) => CursorIcon::NsResize,
+        }
+    }
+
     /// Пометка, которую сейчас тянут мышью.
     fn stroke(&self) -> Option<Mark> {
         let from = self.pulling()?;
@@ -272,7 +359,12 @@ impl Overlay {
                 self.finish_text();
                 self.typing = Some((self.mouse, String::new()));
             }
-            Phase::Select => self.drag = Some(self.mouse),
+            Phase::Select => match (self.frame, self.edges()) {
+                (Some(was), Some(edges)) if self.tool.is_none() => {
+                    self.hold = Some(Hold { edges, was, from: self.mouse });
+                }
+                _ => self.drag = Some(self.mouse),
+            },
             _ => self.skip(),
         }
     }
@@ -284,8 +376,27 @@ impl Overlay {
             self.drag = None;
             return None;
         }
+        if let Some(h) = self.hold {
+            self.frame = self.framed();
+            self.hold = None;
+            // Щелчок внутри рамки снимает, движение — только двигает.
+            return if h.edges == WHOLE && near(self.mouse, h.from, 2.0) { self.take_screen() } else { None };
+        }
         let pulled = self.pulling();
         self.drag.take()?;
+        if self.frame.is_some() && pulled.is_none() {
+            return None; // щелчок мимо рамки её не сбивает
+        }
+        self.frame = None;
+        if self.precise {
+            self.frame = Some(match (pulled, self.aim()) {
+                (Some(from), _) => self.selection(from),
+                (None, Some(i)) => self.panes[i].rect,
+                (None, None) => self.screen(),
+            });
+            self.locked = None;
+            return None;
+        }
         Some(match (pulled, self.aim()) {
             (Some(from), _) => self.take(self.selection(from)),
             (None, Some(i)) => self.take_pane(i),
@@ -293,8 +404,11 @@ impl Overlay {
         })
     }
 
-    /// Снять монитор под курсором, а если окно выбрано клавишей — это окно.
+    /// Снять монитор под курсором, а если есть рамка или окно, выбранное клавишей, — их.
     pub fn take_screen(&mut self) -> Option<Rect> {
+        if let (Phase::Select, Some(r)) = (&self.phase, self.framed()) {
+            return Some(self.take(r));
+        }
         if let (Phase::Select, Some(i)) = (&self.phase, self.held()) {
             self.drag = None;
             return Some(self.take_pane(i));
@@ -335,6 +449,10 @@ impl Overlay {
             }
             return false;
         }
+        if self.hold.take().is_some() || self.frame.take().is_some() {
+            self.drag = None;
+            return false;
+        }
         self.cancel();
         true
     }
@@ -345,6 +463,7 @@ impl Overlay {
             return self.skip();
         }
         (self.tool, self.typing, self.drag) = (None, None, None);
+        (self.frame, self.hold) = (None, None);
         self.phase = Phase::Cancel(self.now);
     }
 
@@ -413,7 +532,7 @@ impl Overlay {
     fn chase(&mut self, dt: f32) {
         self.locked = self.locked.filter(|_| self.held().is_some()); // вернувшаяся мышь выбор не вернёт
         let free = matches!(self.phase, Phase::Select) && self.pulling().is_none() && self.tool.is_none()
-            && self.now > OPEN * 0.6;
+            && self.frame.is_none() && self.now > OPEN * 0.6;
         let goal = self.aim().filter(|_| free).map(|i| {
             let r = self.panes[i].rect;
             [r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32]
@@ -442,6 +561,7 @@ impl Overlay {
     fn take(&mut self, rect: Rect) -> Rect {
         self.finish_text();
         self.tool = None;
+        (self.frame, self.hold) = (None, None);
         if !self.style.animation {
             self.phase = Phase::Cancel(self.now);
             return rect;
@@ -465,7 +585,7 @@ impl Overlay {
         self.now += dt;
         g.look = self.style.look();
         self.chase(dt);
-        let target = if self.pulling().is_some() || self.is_typing() { 0.0 } else { 1.0 };
+        let target = if self.pulling().is_some() || self.hold.is_some() || self.is_typing() { 0.0 } else { 1.0 };
         self.hud += (target - self.hud) * (1.0 - (-dt * 16.0).exp());
         self.dodge(dt);
         let mut alive = true;
@@ -493,7 +613,9 @@ impl Overlay {
         let (w, h) = (m.w as f32, m.h as f32);
         let mouse = [self.mouse[0] - m.x as f32, self.mouse[1] - m.y as f32];
         let u = h / 1080.0;
-        let rect = self.pulling().filter(|_| self.tool.is_none()).map(|from| self.selection(from));
+        let pulled = self.pulling().filter(|_| self.tool.is_none()).map(|from| self.selection(from));
+        let framed = self.framed().filter(|_| self.tool.is_none() && pulled.is_none());
+        let rect = pulled.or(framed);
         let grip = self.grip.map(|[x0, y0, x1, y1]| {
             let (x, y) = (m.x as f32, m.y as f32);
             [x0 - x, y0 - y, x1 - x, y1 - y]
@@ -531,6 +653,15 @@ impl Overlay {
                 g.solid([[x, y], [x + t * sx, y], [x + t * sx, y + (l - t) * sy], [x, y + l * sy]], AZURE);
             }
         }
+        if framed.is_some() {
+            // За эти точки рамку тянут.
+            let [x0, y0, x1, y1] = sel;
+            let (cx, cy, s) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, 5.0 * u);
+            for [x, y] in [[x0, y0], [cx, y0], [x1, y0], [x0, cy], [x1, cy], [x0, y1], [cx, y1], [x1, y1]] {
+                g.rect(x - s - 2.0 * u, y - s - 2.0 * u, x + s + 2.0 * u, y + s + 2.0 * u, NAVY);
+                g.rect(x - s, y - s, x + s, y + s, WHITE);
+            }
+        }
         let pane = self.aim().filter(|_| rect.is_none() && grip.is_some()).map(|i| &self.panes[i]);
         if let Some(p) = pane {
             let whole = self.home(p.rect) == (self.screens.iter().position(|s| s == m).unwrap_or(0), true);
@@ -538,7 +669,7 @@ impl Overlay {
         }
         // Подпись — на одном мониторе: где курсор или где само окно.
         let label = match (rect, pane) {
-            (Some(r), _) => Some((self.screen(), format!("{} × {}", r.w, r.h))),
+            (Some(r), _) => Some((if framed.is_some() { self.screens[self.home(r).0] } else { self.screen() }, format!("{} × {}", r.w, r.h))),
             (_, Some(p)) => {
                 let size = format!("{}   {} × {}", p.name.to_uppercase(), p.rect.w, p.rect.h);
                 Some((self.screens[self.home(p.rect).0], size))
@@ -567,6 +698,72 @@ impl Overlay {
             g.line([0.0, y], [w, y], 1.0, fade(CYAN, 0.45 * k));
             g.line([x, 0.0], [x, h], 1.0, fade(CYAN, 0.45 * k));
         }
+        if self.screen() == *m {
+            self.draw_loupe(g, m);
+        }
+    }
+
+    /// Точка, которую увеличивает лупа, и с какой стороны от курсора лупе место.
+    fn focus(&self) -> Option<([f32; 2], [bool; 2])> {
+        if !self.selecting() || self.tool.is_some() {
+            return None;
+        }
+        if let (Some(h), Some(r)) = (self.hold, self.framed()) {
+            let [left, top, right, bottom] = h.edges;
+            let pick = |near: bool, far: bool, at: u32, len: u32, mouse: f32| match (near, far) {
+                (true, _) => at as f32,
+                (_, true) => (at + len) as f32 - 1.0,
+                _ => mouse,
+            };
+            let at = [pick(left, right, r.x, r.w, self.mouse[0]), pick(top, bottom, r.y, r.h, self.mouse[1])];
+            return (h.edges != WHOLE).then_some((at, [!left, !top]));
+        }
+        match self.pulling() {
+            Some(from) => Some((self.mouse, [self.mouse[0] >= from[0], self.mouse[1] >= from[1]])),
+            None => (self.precise && self.frame.is_none()).then_some((self.mouse, [true, true])),
+        }
+    }
+
+    /// Лупа рядом с курсором: пиксели снимка крупно, средний обведён.
+    fn draw_loupe(&self, g: &mut Gfx, m: &Rect) {
+        let Some((at, side)) = self.focus() else { return };
+        let u = m.h as f32 / 1080.0;
+        let cell = (9.0 * u).round().max(4.0);
+        let half = [LOUPE.0 as f32 + 0.5, LOUPE.1 as f32 + 0.5].map(|n| n * cell);
+        let gap = 30.0 * u;
+        // Снаружи области, а если там край монитора — с другой стороны.
+        let place = |mouse: f32, half: f32, room: f32, after: bool| {
+            let (low, high) = (mouse - gap - half * 2.0, mouse + gap);
+            let fits = [low >= 0.0, high + half * 2.0 <= room];
+            if (after && fits[1]) || !fits[0] { high } else { low }.round()
+        };
+        let x0 = place(self.mouse[0] - m.x as f32, half[0], m.w as f32, side[0]);
+        let y0 = place(self.mouse[1] - m.y as f32, half[1], m.h as f32, side[1]);
+        let (x1, y1) = (x0 + half[0] * 2.0, y0 + half[1] * 2.0);
+        let (b, s) = ((3.0 * u).round().max(2.0), 7.0 * u);
+        g.rect(x0 - b + s, y0 - b + s, x1 + b + s, y1 + b + s, AZURE);
+        g.rect(x0 - b, y0 - b, x1 + b, y1 + b, WHITE);
+        g.rect(x0, y0, x1, y1, INK);
+        for j in -LOUPE.1..=LOUPE.1 {
+            for i in -LOUPE.0..=LOUPE.0 {
+                let p = [at[0].floor() + i as f32 + 0.5, at[1].floor() + j as f32 + 0.5];
+                if !self.screens.iter().any(|r| r.has(p)) {
+                    continue;
+                }
+                // Все углы берут цвет из середины пикселя: клетка выходит ровной.
+                let uv = g.shot_uv([p[0] - m.x as f32, p[1] - m.y as f32]);
+                let (x, y) = (x0 + (i + LOUPE.0) as f32 * cell, y0 + (j + LOUPE.1) as f32 * cell);
+                g.quad([[x, y], [x + cell, y], [x + cell, y + cell], [x, y + cell]], [uv; 4], WHITE, Fill::Shot);
+            }
+        }
+        let (cx, cy, t) = (x0 + LOUPE.0 as f32 * cell, y0 + LOUPE.1 as f32 * cell, (2.0 * u).round().max(1.0));
+        for (t, c) in [(t * 2.0, WHITE), (t, NAVY)] {
+            let (x0, y0, x1, y1) = (cx - t, cy - t, cx + cell + t, cy + cell + t);
+            g.rect(x0, y0, x1, cy, c);
+            g.rect(x0, cy + cell, x1, y1, c);
+            g.rect(x0, cy, cx, cy + cell, c);
+            g.rect(cx + cell, cy, x1, cy + cell, c);
+        }
     }
 
     /// Подсказку можно убрать, но об отправке на сайт человек должен знать всегда.
@@ -582,14 +779,18 @@ impl Overlay {
         let xf = Xf::new(mix(-900.0, 0.0, k) * u, h - 40.0 * u, -7.0, u);
         let title = match self.tool {
             Some(tool) => tool.title(),
+            None if self.frame.is_some() => "ПОДГОНКА",
             None if self.to_site() => "СНИМОК НА САЙТ",
             None => "ВЫДЕЛИ ОБЛАСТЬ",
         };
+        let site = if self.to_site() { "   /   СНИМОК УЙДЕТ НА САЙТ" } else { "" };
         let hint = match self.site {
             _ if self.tool.is_some() => {
                 let how = if self.tool == Some(Tool::Text) { "ЩЕЛКНИ И ПИШИ   /   ENTER — ГОТОВО" } else { "ТЯНИ МЫШЬЮ" };
-                let site = if self.to_site() { "   /   СНИМОК УЙДЕТ НА САЙТ" } else { "" };
                 format!("{how}   /   BACKSPACE — УБРАТЬ ПОСЛЕДНЮЮ   /   ESC — К ВЫБОРУ ОБЛАСТИ{site}")
+            }
+            _ if self.frame.is_some() => {
+                format!("ТЯНИ ЗА КРАЙ   /   СТРЕЛКИ — СДВИНУТЬ   /   SHIFT + СТРЕЛКИ — РАЗМЕР   /   ENTER — СНЯТЬ   /   ESC — ЗАНОВО{site}")
             }
             None => self.hint.clone(),
             Some(on) => format!("{}   /   S — {}", self.hint, if on { "НЕ НА САЙТ" } else { "НА САЙТ" }),
@@ -1247,6 +1448,86 @@ mod tests {
         assert!(matches!(o.phase, Phase::Cancel(_)));
         let status = Status { ok: false, title: String::new(), detail: String::new() };
         assert!(!o.set_status(status), "ошибку должен показать кто-то другой");
+    }
+
+    fn tune(o: &mut Overlay, a: [f32; 2], b: [f32; 2]) {
+        o.precise = true;
+        o.mouse = a;
+        o.press();
+        o.mouse = b;
+        assert_eq!(o.release(), None, "с Shift снимок ждёт");
+        o.precise = false;
+    }
+
+    #[test]
+    fn frame_is_tuned_by_edges_and_keys() {
+        let mut o = overlay();
+        tune(&mut o, [100.0, 100.0], [299.0, 199.0]);
+        let frame = |x, y, w, h| Some(Rect { x, y, w, h });
+        assert_eq!(o.frame, frame(100, 100, 200, 100));
+        let pull = |o: &mut Overlay, a: [f32; 2], b: [f32; 2]| {
+            o.mouse = a;
+            o.press();
+            o.mouse = b;
+            assert_eq!(o.release(), None);
+            o.frame
+        };
+        assert_eq!(pull(&mut o, [303.0, 150.0], [304.0, 170.0]), frame(100, 100, 201, 100), "край — хоть на пиксель");
+        assert_eq!(pull(&mut o, [98.0, 101.0], [88.0, 91.0]), frame(90, 90, 211, 110));
+        assert_eq!(pull(&mut o, [90.0, 150.0], [900.0, 150.0]), frame(300, 90, 1, 110), "не выворачивается");
+        assert!(o.nudge([-1, 0], false));
+        assert!(o.nudge([5, -10], true));
+        assert_eq!(o.frame, frame(299, 90, 6, 100));
+        assert!(o.nudge([-9999, 9999], false));
+        assert_eq!(o.frame, frame(0, 980, 6, 100), "за край снимка не уходит");
+        o.jump(1);
+        assert_eq!(pull(&mut o, [800.0, 300.0], [800.0, 300.0]), frame(0, 980, 6, 100), "щелчок мимо не снимает");
+        assert_eq!(o.take_screen(), frame(0, 980, 6, 100));
+        assert!(!o.nudge([1, 0], false));
+    }
+
+    #[test]
+    fn frame_survives_marks_and_is_taken_by_a_click() {
+        let mut o = with_windows();
+        tune(&mut o, [200.0, 200.0], [200.0, 200.0]);
+        let chrome = Rect { x: 100, y: 100, w: 800, h: 600 };
+        assert_eq!(o.frame, Some(chrome), "Shift и щелчок берут окно");
+        assert_eq!(o.cursor(), CursorIcon::Move);
+        o.pick_tool(Tool::Frame);
+        assert_eq!(o.cursor(), CursorIcon::Crosshair);
+        o.press();
+        o.mouse = [300.0, 300.0];
+        assert_eq!(o.release(), None);
+        assert_eq!(o.take_marks().len(), 1);
+        o.pick_tool(Tool::Frame);
+        assert_eq!(o.frame, Some(chrome));
+        o.press();
+        assert_eq!(o.release(), Some(chrome));
+        assert!(!o.selecting());
+    }
+
+    #[test]
+    fn escape_drops_the_frame_first_and_a_new_drag_replaces_it() {
+        let mut o = overlay();
+        tune(&mut o, [100.0, 100.0], [299.0, 199.0]);
+        assert!(!o.dismiss());
+        assert!(o.frame.is_none() && o.selecting());
+        tune(&mut o, [100.0, 100.0], [299.0, 199.0]);
+        assert_eq!(drag(&mut o, [500.0, 500.0], [599.0, 599.0]), Rect { x: 500, y: 500, w: 100, h: 100 });
+    }
+
+    #[test]
+    fn loupe_follows_the_edge() {
+        let mut o = overlay();
+        o.mouse = [50.0, 50.0];
+        assert!(o.focus().is_none(), "без Shift экран не загорожен");
+        o.precise = true;
+        assert_eq!(o.focus(), Some(([50.0, 50.0], [true, true])));
+        tune(&mut o, [300.0, 300.0], [100.0, 100.0]);
+        assert!(o.focus().is_none());
+        o.mouse = [304.0, 200.0];
+        o.press();
+        assert_eq!(o.focus(), Some(([300.0, 200.0], [true, true])), "крайний пиксель, а не курсор");
     }
 
     #[test]

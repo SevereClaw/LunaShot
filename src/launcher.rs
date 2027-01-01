@@ -398,7 +398,7 @@ impl Launcher {
         }
         self.note = None;
         if let Some(gallery) = &mut self.gallery {
-            let choice = gallery.key(code);
+            let choice = gallery.key(code, self.mods.contains(Modifiers::CONTROL));
             return self.choose(choice);
         }
         let at = ITEMS.iter().position(|i| *i == self.focus).unwrap_or(0);

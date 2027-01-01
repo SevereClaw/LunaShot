@@ -51,9 +51,9 @@ use windows_sys::Win32::{
     Graphics::Gdi::{CreateRectRgn, SetWindowRgn},
     Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED},
     System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
-    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON},
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_SHIFT},
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
+        AllowSetForegroundWindow, GetForegroundWindow, MessageBoxW, SetCursorPos, SetWindowPos, ASFW_ANY, HWND_TOPMOST, MB_ICONERROR,
         MB_SETFOREGROUND, MB_TOPMOST, SWP_NOACTIVATE,
     },
 };
@@ -122,6 +122,7 @@ struct Session {
     clipped: bool,
     /// Закрыт клавишей Esc или правой кнопкой.
     dismissed: bool,
+    ctrl: bool,
     /// Что было под каждой пометкой, от первой к последней.
     patches: Vec<marks::Patch>,
 }
@@ -177,7 +178,11 @@ fn no_transitions(window: &Window) {
 
 /// Esc или кнопка мыши ещё зажаты.
 fn still_held() -> bool {
-    [VK_ESCAPE, VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(*k as i32) } < 0)
+    [VK_ESCAPE, VK_LBUTTON, VK_RBUTTON].into_iter().any(pressed)
+}
+
+fn pressed(key: u16) -> bool {
+    unsafe { GetAsyncKeyState(key as i32) < 0 }
 }
 
 fn create_gl(el: &ActiveEventLoop) -> Result<Gl, String> {
@@ -641,12 +646,31 @@ impl App {
             Choice::Folder => return open_folder(&output::folder()),
             Choice::NoSite => "Чтобы отправлять снимки на сайт, установи CyberSite".into(),
             Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
+            Choice::Copy(list) => match (output::copy_shots(list), list.len()) {
+                (Ok(()), 1) => "Снимок в буфере обмена".into(),
+                (Ok(()), n) => format!("В буфере обмена файлы: {n}"),
+                (Err(e), _) => format!("Не скопировалось: {e}"),
+            },
+            Choice::Trash(list) => {
+                let shared = output::shared(&site);
+                let owner = self.panel.as_ref().map_or(std::ptr::null_mut(), |p| hwnd(&p.window));
+                let good = output::trash(list, owner);
+                let on_site = |p: &&PathBuf| !p.exists() && p.file_name().is_some_and(|n| shared.contains(&*n.to_string_lossy()));
+                let mut note = format!("В корзине: {good}");
+                if good < list.len() {
+                    note += &format!(", не получилось: {}", list.len() - good);
+                }
+                match list.iter().filter(on_site).count() {
+                    0 => note,
+                    n => note + &format!(". На сайте остались: {n}"),
+                }
+            }
             Choice::Unshare(list) => each(list, &|p| output::unshare(p, &site), "Убрано с сайта"),
         };
         self.refresh_gallery();
         if let Some(panel) = &mut self.panel {
             panel.ui.note = Some(note);
-            if let (Some(gallery), false) = (&mut panel.ui.gallery, choice == Choice::NoSite) {
+            if let (Some(gallery), false) = (&mut panel.ui.gallery, matches!(choice, Choice::NoSite | Choice::Copy(_))) {
                 gallery.unpick();
             }
         }
@@ -724,7 +748,7 @@ impl App {
         if many {
             hint += "   /   ПРОБЕЛ — ВСЕ МОНИТОРЫ";
         }
-        self.open(shot, windows, panes, hint + "   /   1, 2, 3, 4 — ПОМЕТКИ   /   ESC — ОТМЕНА");
+        self.open(shot, windows, panes, hint + "   /   SHIFT — ТОЧНО   /   1, 2, 3, 4 — ПОМЕТКИ   /   ESC — ОТМЕНА");
         Ok(())
     }
 
@@ -734,12 +758,14 @@ impl App {
         let mouse = [(cx - shot.x) as f32, (cy - shot.y) as f32];
         let mut overlay = Overlay::new(shot.screens.clone(), mouse, hint, self.settings.style);
         overlay.attach(panes);
+        overlay.precise = pressed(VK_SHIFT); // могли зажать до открытия
         // Клавишу S саму по себе могли назначить для снимка: тогда до оверлея она не дойдёт.
         let taken = self.active == Some(HotKey::new(None, Code::KeyS));
         if output::site_linked() && !taken {
             overlay.allow_site();
         }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
+        gl.window.set_cursor(CursorIcon::Crosshair);
         cloak(&gl.window, true);
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
@@ -748,7 +774,7 @@ impl App {
             place(&gl.window, &shot);
         }
         hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, patches: Vec::new() });
+        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, dismissed: false, ctrl: pressed(VK_CONTROL), patches: Vec::new() });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -860,6 +886,16 @@ fn modifiers(m: ModifiersState) -> Modifiers {
 /// Удержание имеет смысл только для стрелок: крутить ползунок и ходить по списку.
 fn code_repeats(code: KeyCode) -> bool {
     matches!(code, KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight)
+}
+
+fn arrow(key: PhysicalKey) -> Option<[i32; 2]> {
+    Some(match key {
+        PhysicalKey::Code(KeyCode::ArrowLeft) => [-1, 0],
+        PhysicalKey::Code(KeyCode::ArrowRight) => [1, 0],
+        PhysicalKey::Code(KeyCode::ArrowUp) => [0, -1],
+        PhysicalKey::Code(KeyCode::ArrowDown) => [0, 1],
+        _ => return None,
+    })
 }
 
 fn place(window: &Window, shot: &Shot) {
@@ -1013,6 +1049,11 @@ impl ApplicationHandler<Event> for App {
         let mut taken = None;
         let mut undo = false;
         match event {
+            // Из очереди событий, а не с клавиатуры: к разбору быстрого нажатия Shift уже отпущен.
+            WindowEvent::ModifiersChanged(m) => {
+                s.ctrl = m.state().control_key();
+                s.overlay.precise = m.state().shift_key();
+            }
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 let size = PhysicalSize::new(s.shot.w, s.shot.h + EXTRA_ROWS as u32);
                 let _ = inner_size_writer.request_inner_size(size);
@@ -1042,6 +1083,16 @@ impl ApplicationHandler<Event> for App {
                     _ => s.overlay.type_text(event.text.as_deref().unwrap_or_default()),
                 }
             }
+            // Стрелки двигают рамку, а пока её нет — сам курсор, по одному пикселю.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && arrow(event.physical_key).is_some() =>
+            {
+                let [x, y] = arrow(event.physical_key).unwrap_or_default();
+                if s.overlay.selecting() && !s.overlay.nudge([x as i64, y as i64], s.overlay.precise) {
+                    let (cx, cy) = capture::cursor();
+                    unsafe { SetCursorPos(cx + x, cy + y) };
+                }
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
@@ -1052,12 +1103,11 @@ impl ApplicationHandler<Event> for App {
                     PhysicalKey::Code(KeyCode::Digit4 | KeyCode::Numpad4) => Some(marks::Tool::Blur),
                     _ => None,
                 };
-                let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0;
                 match event.logical_key {
                     _ if tool.is_some() => tool.into_iter().for_each(|t| s.overlay.pick_tool(t)),
                     Key::Named(NamedKey::Escape) => s.dismissed |= s.overlay.dismiss(),
                     Key::Named(NamedKey::Backspace) => undo = s.overlay.selecting(),
-                    _ if ctrl && event.physical_key == PhysicalKey::Code(KeyCode::KeyZ) => undo = s.overlay.selecting(),
+                    _ if s.ctrl && event.physical_key == PhysicalKey::Code(KeyCode::KeyZ) => undo = s.overlay.selecting(),
                     Key::Named(NamedKey::Enter) => taken = s.overlay.take_screen(),
                     Key::Named(NamedKey::Space) => taken = s.overlay.take_all(),
                     Key::Named(NamedKey::Tab) => s.overlay.jump(1),
@@ -1069,6 +1119,9 @@ impl ApplicationHandler<Event> for App {
             // Alt+F4 закрывает оверлей, а не программу.
             WindowEvent::CloseRequested => s.overlay.cancel(),
             _ => {}
+        }
+        if let Some(gl) = &self.gl {
+            gl.window.set_cursor(s.overlay.cursor());
         }
         self.stamp(); // до сохранения: недописанная подпись тоже должна попасть в снимок
         if undo {

@@ -22,6 +22,7 @@ enum Target {
     Shot(usize),
     Back,
     Open,
+    Trash,
     Site,
 }
 use Target::*;
@@ -33,6 +34,8 @@ pub enum Choice {
     Folder,
     Share(Vec<PathBuf>),
     Unshare(Vec<PathBuf>),
+    Copy(Vec<PathBuf>),
+    Trash(Vec<PathBuf>),
     /// Отправлять некому: CyberSite не установлен.
     NoSite,
 }
@@ -134,13 +137,14 @@ impl Gallery {
             }
             Back => [38.0, 622.0, 160.0, 42.0],
             Open => [214.0, 622.0, 200.0, 42.0],
+            Trash => [430.0, 622.0, 194.0, 42.0],
             Site => [640.0, 622.0, 439.0, 42.0],
         }
     }
 
     fn under_mouse(&self) -> Option<Target> {
         let [mx, my] = self.mouse;
-        self.visible().map(Shot).chain([Back, Open, Site]).find(|t| {
+        self.visible().map(Shot).chain([Back, Open, Trash, Site]).find(|t| {
             let [x, y, w, h] = self.area(*t);
             mx >= x && mx < x + w && my >= y && my < y + h
         })
@@ -204,6 +208,15 @@ impl Gallery {
         if new.is_empty() { (all, true) } else { (new, false) }
     }
 
+    /// С чем работают клавиши: выбранные снимки, а без выбора — тот, что под рамкой.
+    fn subject(&self) -> Option<Vec<PathBuf>> {
+        let picked: Vec<_> = self.shots.iter().filter(|p| self.picked.contains(*p)).cloned().collect();
+        match self.focus {
+            Shot(i) if picked.is_empty() => Some(vec![self.shots.get(i)?.clone()]),
+            _ => Some(picked).filter(|p| !p.is_empty()),
+        }
+    }
+
     fn activate(&mut self, t: Target) -> Option<Choice> {
         match t {
             Back => Some(Choice::Back),
@@ -214,6 +227,7 @@ impl Gallery {
                     _ => Choice::Folder,
                 })
             }
+            Trash => self.subject().map(Choice::Trash),
             Site if !self.linked => Some(Choice::NoSite),
             Site => match self.chosen() {
                 (list, _) if list.is_empty() => None,
@@ -227,11 +241,13 @@ impl Gallery {
         }
     }
 
-    pub fn key(&mut self, code: KeyCode) -> Option<Choice> {
+    pub fn key(&mut self, code: KeyCode, ctrl: bool) -> Option<Choice> {
         let count = self.shots.len();
         let step = |by: isize, i: usize| i.saturating_add_signed(by).min(count.saturating_sub(1));
         let next = match (code, self.focus) {
             (KeyCode::Escape | KeyCode::Backspace, _) => return Some(Choice::Back),
+            (KeyCode::Delete, _) => return self.subject().map(Choice::Trash),
+            (KeyCode::KeyC, _) if ctrl => return self.subject().map(Choice::Copy),
             (KeyCode::PageDown, _) => {
                 self.scroll_to(self.top + ROWS);
                 Shot(self.top * COLUMNS)
@@ -242,10 +258,12 @@ impl Gallery {
             }
             (KeyCode::Tab, Shot(_)) => Back,
             (KeyCode::Tab | KeyCode::ArrowRight, Back) => Open,
-            (KeyCode::Tab | KeyCode::ArrowRight, Open) => Site,
-            (KeyCode::ArrowLeft, Site) => Open,
+            (KeyCode::Tab | KeyCode::ArrowRight, Open) => Trash,
+            (KeyCode::Tab | KeyCode::ArrowRight, Trash) => Site,
+            (KeyCode::ArrowLeft, Site) => Trash,
+            (KeyCode::ArrowLeft, Trash) => Open,
             (KeyCode::ArrowLeft, Open) => Back,
-            (KeyCode::Tab, Site) | (KeyCode::ArrowUp, Back | Open | Site) => Shot(self.top * COLUMNS),
+            (KeyCode::Tab, Site) | (KeyCode::ArrowUp, Back | Open | Trash | Site) => Shot(self.top * COLUMNS),
             (KeyCode::ArrowLeft, Shot(i)) => Shot(step(-1, i)),
             (KeyCode::ArrowRight, Shot(i)) => Shot(step(1, i)),
             (KeyCode::ArrowUp, Shot(i)) if i >= COLUMNS => Shot(i - COLUMNS),
@@ -316,7 +334,7 @@ impl Gallery {
             (n, k) => format!("Всего: {n}   /   выбрано: {k}"),
         };
         g.text(id, 346.0, 56.0, Face::Semi, 28.0, &count, CYAN);
-        let hint = note.unwrap_or("Щелчок — выбрать   /   два щелчка — открыть   /   колесо — листать");
+        let hint = note.unwrap_or("Щелчок — выбрать   /   два щелчка — открыть   /   Ctrl+C — копировать");
         g.text(id, 340.0, 88.0, Face::Semi, 24.0, &fit(g, hint, 24.0, size[0] - 380.0), WHITE);
 
         if self.shots.is_empty() {
@@ -337,6 +355,7 @@ impl Gallery {
 
         self.draw_button(g, Back, "НАЗАД", true);
         self.draw_button(g, Open, if self.picked.len() == 1 { "ОТКРЫТЬ" } else { "ОТКРЫТЬ ПАПКУ" }, true);
+        self.draw_button(g, Trash, "УДАЛИТЬ", !self.picked.is_empty());
         let (list, remove) = self.chosen();
         let text = match list.len() {
             0 => "ВЫБЕРИ СНИМКИ ДЛЯ САЙТА".to_string(),
@@ -440,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn keys_copy_and_delete_the_choice_or_the_framed_shot() {
+        let mut g = gallery(5);
+        assert_eq!(g.key(KeyCode::Delete, false), Some(Choice::Trash(vec![shot(0)])));
+        assert_eq!(click(&mut g, Trash), None, "кнопке нужен выбор");
+        assert_eq!(g.key(KeyCode::Delete, false), None);
+        click(&mut g, Shot(3));
+        click(&mut g, Shot(1));
+        g.on_site.insert(name(&shot(1)));
+        assert_eq!(g.key(KeyCode::KeyC, false), None);
+        assert_eq!(g.key(KeyCode::KeyC, true), Some(Choice::Copy(vec![shot(1), shot(3)])));
+        assert_eq!(click(&mut g, Trash), Some(Choice::Trash(vec![shot(1), shot(3)])));
+        assert_eq!(gallery(0).key(KeyCode::Delete, false), None);
+    }
+
+    #[test]
     fn double_click_opens_and_keeps_the_choice() {
         let mut g = gallery(2);
         click(&mut g, Shot(1));
@@ -460,7 +494,7 @@ mod tests {
         g.scroll(-50.0);
         assert_eq!(g.top, 0);
         for _ in 0..30 {
-            g.key(KeyCode::ArrowDown);
+            g.key(KeyCode::ArrowDown, false);
         }
         assert_eq!((g.focus, g.top), (Shot(17), 2));
     }
@@ -476,7 +510,7 @@ mod tests {
         assert_eq!(g.top, 0);
         g.refresh(Vec::new(), HashSet::new());
         assert!(g.picked.is_empty() && g.wanted().is_none());
-        assert_eq!(g.key(KeyCode::Enter), None);
+        assert_eq!(g.key(KeyCode::Enter, false), None);
     }
 
     #[test]

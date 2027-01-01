@@ -5,7 +5,15 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    },
 };
 
 /// Имя снимка — время, когда он сделан.
@@ -134,16 +142,40 @@ fn shelf(at: DateTime<Local>, app: &str) -> PathBuf {
     Path::new(&month).join(app)
 }
 
+fn copy_image(rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
+    let image = arboard::ImageData { width: w as usize, height: h as usize, bytes: Cow::Borrowed(rgba) };
+    arboard::Clipboard::new().and_then(|mut c| c.set_image(image)).map_err(|e| e.to_string())
+}
+
+/// Один снимок копируется картинкой, несколько — файлами: картинка в буфере бывает только одна.
+pub fn copy_shots(list: &[PathBuf]) -> Result<(), String> {
+    if let [one] = list {
+        let (rgba, w, h) = read_png(one)?;
+        return copy_image(&rgba, w, h);
+    }
+    arboard::Clipboard::new().and_then(|mut c| c.set().file_list(list)).map_err(|e| e.to_string())
+}
+
+/// Убирает снимки в корзину и возвращает, сколько убралось. Если корзины на диске нет,
+/// Windows сама переспросит, прежде чем удалить насовсем.
+pub fn trash(list: &[PathBuf], owner: HWND) -> usize {
+    // Список путей: после каждого ноль, в конце ещё один.
+    let from: Vec<u16> = list.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0])).chain([0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner,
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT) as u16,
+        ..Default::default()
+    };
+    if !list.is_empty() {
+        unsafe { SHFileOperationW(&mut op) };
+    }
+    list.iter().filter(|p| !p.exists()).count()
+}
+
 pub fn deliver(rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: bool) -> Outcome {
-    let clipboard = arboard::Clipboard::new()
-        .and_then(|mut c| {
-            c.set_image(arboard::ImageData {
-                width: w as usize,
-                height: h as usize,
-                bytes: Cow::Borrowed(&rgba),
-            })
-        })
-        .map_err(|e| e.to_string());
+    let clipboard = copy_image(&rgba, w, h);
     let file = save(&folder(), app, Local::now(), &rgba, w, h);
     let site = file.as_ref().ok().filter(|_| to_site).map(|f| share(f, &site_folder()).map(|_| ()));
     Outcome { file, clipboard, site }
@@ -233,6 +265,17 @@ mod tests {
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03.png"));
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03_1.png"));
         assert_eq!(shot("Рабочий стол"), month.join("Рабочий стол").join("2026-03-09_01-02-03.png"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_listed_shots_go_to_the_trash() {
+        let root = std::env::temp_dir().join(format!("lunashot-trash-{}", std::process::id()));
+        let at = Local.with_ymd_and_hms(2026, 3, 9, 1, 2, 3).unwrap();
+        let all: Vec<_> = (0..3).map(|_| save(&root, "Ёж", at, &[255; 4], 1, 1).unwrap()).collect();
+        assert_eq!(trash(&all[..2], std::ptr::null_mut()), 2);
+        assert_eq!(shots(&root), [all[2].clone()]);
+        assert_eq!(trash(&[], std::ptr::null_mut()), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
