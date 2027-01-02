@@ -36,7 +36,7 @@ impl Look {
         Look { tint, water, bubbles: bubbles as i32 as f32 }
     }
 
-    fn apply(&self, c: Color) -> Color {
+    pub fn apply(&self, c: Color) -> Color {
         let row = |r: [f32; 3]| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]).clamp(0.0, 1.0);
         [row(self.tint[0]), row(self.tint[1]), row(self.tint[2]), c[3]]
     }

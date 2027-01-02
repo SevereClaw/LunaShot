@@ -4,6 +4,7 @@
 mod apps;
 mod autostart;
 mod capture;
+mod cursor;
 mod discord;
 mod editor;
 mod folder;
@@ -13,6 +14,7 @@ mod hook;
 mod launcher;
 mod log;
 mod marks;
+mod menu;
 mod output;
 mod preview;
 mod scene;
@@ -23,7 +25,7 @@ mod update;
 mod wgc;
 
 use capture::Shot;
-use gfx::Gfx;
+use gfx::{Gfx, Look};
 use gallery::{Choice, Gallery};
 use launcher::{Action, Launcher};
 use global_hotkey::{
@@ -46,12 +48,10 @@ use std::{
     ffi::CString,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use windows_sys::Win32::{
@@ -73,7 +73,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::windows::WindowAttributesExtWindows,
-    window::{CursorIcon, Icon, Window, WindowId, WindowLevel},
+    window::{Cursor, CursorIcon, CustomCursor, Icon, Window, WindowId, WindowLevel},
 };
 
 /// Окно на строку выше экрана: иначе драйвер включает эксклюзивный
@@ -90,6 +90,8 @@ enum Event {
     /// Снимок через столько секунд.
     Countdown(u64),
     OpenLauncher,
+    /// Меню значка в трее.
+    OpenMenu,
     OpenFolder,
     OpenLog,
     OpenSiteFolder,
@@ -136,7 +138,9 @@ struct Session {
     windows: apps::Windows,
     overlay: Overlay,
     last: Option<Instant>,
-    /// Окно уже обрезано до одного монитора.
+    /// Какую часть снимка закрывает окно: сначала все мониторы, потом один.
+    cover: capture::Rect,
+    /// Окно уже ушло на один монитор, остальные свободны.
     clipped: bool,
     /// После этого клавиатуру уже вернули прежней программе.
     returned: bool,
@@ -181,6 +185,8 @@ struct App {
     last: Option<(i32, i32, u32, u32)>,
     /// Цвет и толщина пометок, выбранные в прошлый раз.
     pen: editor::Pen,
+    /// Прицел и то, для каких цветов и масштаба он нарисован.
+    cross: Option<(Look, f32, CustomCursor)>,
     /// Громкость, которую человек уже слышал: новую надо показать.
     heard: f32,
     worker: Option<JoinHandle<()>>,
@@ -374,69 +380,20 @@ impl App {
             let _ = autostart::set(true, &self.exe); // программу могли перенести в другую папку
         }
 
-        let shoot = MenuItem::new("Сделать снимок", true, None);
-        let launcher = MenuItem::new("Открыть лаунчер", true, None);
-        let folder = MenuItem::new("Открыть папку со снимками", true, None);
-        let quit = MenuItem::new("Выход", true, None);
-        let share = MenuItem::new("Последний снимок — на сайт", true, None);
-        let site = MenuItem::new("Снимки на сайте", true, None);
-        let discord = MenuItem::new("Подключить Discord (ссылка из буфера)", true, None);
-        let soon = MenuItem::new("Снимок через 3 секунды", true, None);
-        let later = MenuItem::new("Снимок через 5 секунд", true, None);
-        let errors = MenuItem::new("Журнал ошибок", true, None);
-        let menu = Menu::with_items(&[&shoot, &soon, &later, &launcher, &folder]).map_err(|e| e.to_string())?;
-        if output::site_linked() {
-            menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site, &discord]).map_err(|e| e.to_string())?;
-        }
-        menu.append_items(&[&PredefinedMenuItem::separator(), &errors, &quit]).map_err(|e| e.to_string())?;
-        let (shoot, launcher, folder, quit) =
-            (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
-        let (share, site, discord) = (share.into_id(), site.into_id(), discord.into_id());
-        let (soon, later, errors) = (soon.into_id(), later.into_id(), errors.into_id());
-        let p = self.proxy.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-            let event = if e.id == shoot {
-                Event::Shoot
-            } else if e.id == soon {
-                Event::Countdown(3)
-            } else if e.id == later {
-                Event::Countdown(5)
-            } else if e.id == launcher {
-                Event::OpenLauncher
-            } else if e.id == folder {
-                Event::OpenFolder
-            } else if e.id == errors {
-                Event::OpenLog
-            } else if e.id == share {
-                Event::ShareLatest
-            } else if e.id == site {
-                Event::OpenSiteFolder
-            } else if e.id == discord {
-                Event::ConnectDiscord
-            } else if e.id == quit {
-                Event::Quit
-            } else {
-                return;
-            };
-            let _ = p.send_event(event);
-        })));
         let p = self.proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: TrayButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = e
-            {
-                let _ = p.send_event(Event::Shoot);
+            if let TrayIconEvent::Click { button, button_state: MouseButtonState::Up, .. } = e {
+                let _ = match button {
+                    TrayButton::Left => p.send_event(Event::Shoot),
+                    TrayButton::Right => p.send_event(Event::OpenMenu),
+                    _ => Ok(()),
+                };
             }
         }));
         let icon = tray_icon::Icon::from_rgba(include_bytes!("../assets/tray.rgba").to_vec(), 32, 32)
             .map_err(|e| e.to_string())?;
         self.tray = Some(
             TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
                 .with_icon(icon)
                 .build()
                 .map_err(|e| e.to_string())?,
@@ -468,6 +425,43 @@ impl App {
             self.open_panel(el)?;
         }
         Ok(())
+    }
+
+    /// Готовит прицел под нынешние цвета и монитор.
+    fn draw_cross(&mut self, el: &ActiveEventLoop) {
+        let look = self.settings.style.look();
+        let unit = capture::monitor_under_cursor().map_or(1.0, |(_, m)| (m.bottom - m.top) as f32 / 1080.0);
+        if self.cross.as_ref().is_some_and(|(l, u, _)| (*l, *u) == (look, unit)) {
+            return;
+        }
+        let (rgba, side) = cursor::picture(&look, unit);
+        // Не вышло — останется системный крестик.
+        self.cross = CustomCursor::from_rgba(rgba, side, side, side / 2, side / 2)
+            .ok()
+            .map(|source| (look, unit, el.create_custom_cursor(source)));
+    }
+
+    fn open_menu(&self) {
+        let mut items = vec![
+            ("Сделать снимок", Some(Event::Shoot)),
+            ("Снимок через 3 секунды", Some(Event::Countdown(3))),
+            ("Снимок через 5 секунд", Some(Event::Countdown(5))),
+            ("Открыть лаунчер", Some(Event::OpenLauncher)),
+            ("Открыть папку со снимками", Some(Event::OpenFolder)),
+            ("", None),
+        ];
+        if output::site_linked() {
+            items.push(("Последний снимок — на сайт", Some(Event::ShareLatest)));
+            items.push(("Снимки на сайте", Some(Event::OpenSiteFolder)));
+            items.push(("Подключить Discord (ссылка из буфера)", Some(Event::ConnectDiscord)));
+            items.push(("", None));
+        }
+        items.push(("Журнал ошибок", Some(Event::OpenLog)));
+        items.push(("Выход", Some(Event::Quit)));
+        let p = self.proxy.clone();
+        menu::open(items, self.settings.style.look(), move |event| {
+            let _ = p.send_event(event);
+        });
     }
 
     /// Занимает клавишу из настроек, а если она занята — запасную.
@@ -895,6 +889,7 @@ impl App {
 
     /// Снимает, когда только что спрятанное окно точно исчезнет с экрана.
     fn shoot_soon(&self) {
+        hook::lock(true);
         let p = self.proxy.clone();
         thread::spawn(move || {
             unsafe { DwmFlush() };
@@ -963,6 +958,7 @@ impl App {
     }
 
     fn shoot(&mut self) -> Result<(), String> {
+        hook::lock(true); // до захвата экрана: он занимает время
         if self.cut_short() {
             self.shoot_soon();
             return Ok(());
@@ -1021,22 +1017,21 @@ impl App {
             overlay.allow_site();
         }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
-        gl.window.set_cursor(CursorIcon::Crosshair);
+        gl.window.set_cursor(styled(CursorIcon::Crosshair, &self.cross));
         cloak(&gl.window, true);
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
         set_shy(&gl.window, false);
-        // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
-        for _ in 0..2 {
-            place(&gl.window, &shot);
-        }
-        hook::block_win(true);
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
+        let cover = capture::Rect { x: 0, y: 0, w: shot.w, h: shot.h };
+        place(&gl.window, &shot, cover);
+        self.session = Some(Session { shot, windows, overlay, last: None, cover, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
             cloak(&gl.window, false);
             gl.window.focus_window();
+            // Ещё раз: пока окно было скрыто, вид курсора выбирала другая программа.
+            gl.window.set_cursor(styled(CursorIcon::Crosshair, &self.cross));
         }
     }
 
@@ -1051,19 +1046,28 @@ impl App {
         s.last = Some(now);
         Gl::target(&gl.context, &gl.surface);
         gl.gfx.begin();
-        let bottom = EXTRA_ROWS + s.shot.h as i32;
-        let area = |m: capture::Rect| [m.x as i32, bottom - (m.y + m.h) as i32, m.w as i32, m.h as i32];
-        let alive = s.overlay.frame(&mut gl.gfx, dt, area);
+        let cover = s.cover;
+        let alive = s.overlay.frame(&mut gl.gfx, dt, |m| area_in(cover, m));
         let _ = gl.surface.swap_buffers(&gl.context);
         if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
             // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
             s.clipped = true;
-            hook::block_win(false);
-            let (x, y) = (m.x as i32, m.y as i32);
+            hook::lock(false);
+            // Окно переезжает целиком. Обрезать его мало: мышь обрезка пропускает, а на экране
+            // поверх программ остаётся застывший снимок.
+            s.cover = m;
+            cloak(&gl.window, true); // старый кадр не должен мелькнуть на новом месте
             unsafe {
-                let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
-                SetWindowRgn(hwnd(&gl.window), region, 1);
+                let region = CreateRectRgn(0, 0, m.w as i32, m.h as i32); // без лишней строки снизу
+                SetWindowRgn(hwnd(&gl.window), region, 0);
             }
+            place(&gl.window, &s.shot, m);
+            Gl::target(&gl.context, &gl.surface);
+            gl.gfx.begin();
+            s.overlay.frame(&mut gl.gfx, 0.0, |o| area_in(m, o));
+            let _ = gl.surface.swap_buffers(&gl.context);
+            gl.gfx.finish();
+            cloak(&gl.window, false);
             set_shy(&gl.window, true);
         }
         // И клавиатурой тоже. Но не раньше, чем отпустят клавишу, которой снимали: её повторы достались бы
@@ -1110,7 +1114,7 @@ impl App {
             s.windows.give_back();
         }
         gl.window.set_visible(false);
-        hook::block_win(false);
+        hook::lock(false);
         if let Some(panel) = &mut self.panel {
             // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
             panel.ui.set_shot(s.overlay.screen(), self.settings.style);
@@ -1216,13 +1220,27 @@ fn arrow(key: PhysicalKey) -> Option<[i32; 2]> {
     })
 }
 
-fn place(window: &Window, shot: &Shot) {
-    unsafe {
-        SetWindowPos(
-            hwnd(window), HWND_TOPMOST, shot.x, shot.y, shot.w as i32, shot.h as i32 + EXTRA_ROWS,
-            SWP_NOACTIVATE,
-        );
+/// Вместо системного крестика — свой прицел; остальные курсоры подсказывают, что можно сделать.
+fn styled(icon: CursorIcon, cross: &Option<(Look, f32, CustomCursor)>) -> Cursor {
+    match cross {
+        Some((_, _, c)) if icon == CursorIcon::Crosshair => c.clone().into(),
+        _ => icon.into(),
     }
+}
+
+/// Ставит окно на часть снимка.
+fn place(window: &Window, shot: &Shot, r: capture::Rect) {
+    let (x, y) = (shot.x + r.x as i32, shot.y + r.y as i32);
+    // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
+    for _ in 0..2 {
+        unsafe { SetWindowPos(hwnd(window), HWND_TOPMOST, x, y, r.w as i32, r.h as i32 + EXTRA_ROWS, SWP_NOACTIVATE) };
+    }
+}
+
+/// Место монитора `m` в окне, которое закрывает `cover`: от нижнего левого угла, как принято в OpenGL.
+fn area_in(cover: capture::Rect, m: capture::Rect) -> [i32; 4] {
+    let [x, y] = [m.x as i32 - cover.x as i32, m.y as i32 - cover.y as i32];
+    [x, EXTRA_ROWS + cover.h as i32 - (y + m.h as i32), m.w as i32, m.h as i32]
 }
 
 fn open_folder(dir: &Path) {
@@ -1314,7 +1332,9 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, event: Event) {
         match event {
             Event::Shoot => {
+                self.draw_cross(el);
                 if let Err(e) = self.shoot() {
+                    hook::lock(false);
                     self.restore_panel();
                     error(&format!("Снимок не получился: {e}"));
                 }
@@ -1325,6 +1345,7 @@ impl ApplicationHandler<Event> for App {
                     error(&format!("Лаунчер не открылся: {e}"));
                 }
             }
+            Event::OpenMenu => self.open_menu(),
             Event::Tick => {
                 if self.settings.auto_update {
                     self.update_asked = false;
@@ -1440,11 +1461,11 @@ impl ApplicationHandler<Event> for App {
                 s.overlay.precise = m.state().shift_key();
             }
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
-                let size = PhysicalSize::new(s.shot.w, s.shot.h + EXTRA_ROWS as u32);
+                let size = PhysicalSize::new(s.cover.w, s.cover.h + EXTRA_ROWS as u32);
                 let _ = inner_size_writer.request_inner_size(size);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                s.overlay.mouse = [position.x as f32, position.y as f32];
+                s.overlay.mouse = [position.x as f32 + s.cover.x as f32, position.y as f32 + s.cover.y as f32];
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => s.overlay.press(),
@@ -1461,6 +1482,10 @@ impl ApplicationHandler<Event> for App {
                     s.overlay.jump(if y < 0.0 { 1 } else { -1 });
                 }
             }
+            // Клавиши, зажатые ещё до открытия: ими запускали снимок, а не командовали оверлеем.
+            // Иначе End сразу включала бы стрелку: winit принимает её здесь за «1» цифрового блока.
+            // А Enter, нажатый в лаунчере, снимал бы весь экран.
+            WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             // Пока печатают подпись, все клавиши — её, вместе с повторами при удержании.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && s.overlay.is_typing() =>
@@ -1493,6 +1518,8 @@ impl ApplicationHandler<Event> for App {
                     PhysicalKey::Code(KeyCode::Digit5 | KeyCode::Numpad5) => Some(marks::Tool::Move),
                     _ => None,
                 };
+                // «1» цифрового блока без NumLock — это End: пометок она не выбирает.
+                let tool = tool.filter(|_| !matches!(event.logical_key, Key::Named(_)));
                 match event.logical_key {
                     _ if tool.is_some() => tool.into_iter().for_each(|t| s.overlay.pick_tool(t)),
                     Key::Named(NamedKey::Escape) => s.dismissed |= s.overlay.dismiss(),
@@ -1520,7 +1547,7 @@ impl ApplicationHandler<Event> for App {
             _ => {}
         }
         if let Some(gl) = &self.gl {
-            gl.window.set_cursor(s.overlay.cursor());
+            gl.window.set_cursor(styled(s.overlay.cursor(), &self.cross));
         }
         if selecting {
             self.pen = s.overlay.editor.pen;
@@ -1629,6 +1656,7 @@ fn main() {
         away: false,
         last: None,
         pen: editor::Pen::default(),
+        cross: None,
         heard: 0.0,
         worker: None,
         hotkeys: None,
@@ -1639,5 +1667,23 @@ fn main() {
     };
     if let Err(e) = el.run_app(&mut app) {
         error(&e.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitors_keep_their_place_when_the_window_moves() {
+        let rect = |x, y, w, h| capture::Rect { x, y, w, h };
+        let (main, side) = (rect(0, 0, 1920, 1080), rect(1920, 200, 1280, 720));
+        let all = rect(0, 0, 3200, 1080);
+        assert_eq!(area_in(all, main), [0, EXTRA_ROWS, 1920, 1080]);
+        assert_eq!(area_in(all, side), [1920, EXTRA_ROWS + 160, 1280, 720]);
+        // Окно ушло на боковой монитор: он занимает его целиком, а главный остался за краем.
+        assert_eq!(area_in(side, side), [0, EXTRA_ROWS, 1280, 720]);
+        let [x, _, w, _] = area_in(side, main);
+        assert!(x + w <= 0);
     }
 }
