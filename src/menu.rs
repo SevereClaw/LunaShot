@@ -258,7 +258,7 @@ fn draw(rows: &[&str], layout: &Layout, look: &Look, lit: Option<usize>) -> Vec<
     let u = layout.scale;
     let [w, h] = layout.size.map(|v| v as f32);
     let skew = h * SLANT;
-    let mut c = Canvas { size: layout.size, px: vec![[0.0; 4]; (layout.size[0] * layout.size[1]) as usize] };
+    let mut c = Canvas::new(layout.size);
     let [ink, azure, navy, white] = [INK, AZURE, NAVY, WHITE].map(|v| look.apply(v));
     let edge = (EDGE * u).round();
     c.slab([0.0, 0.0, w - skew, h], skew, azure);
@@ -285,12 +285,18 @@ fn draw(rows: &[&str], layout: &Layout, look: &Look, lit: Option<usize>) -> Vec<
     c.px.iter().flat_map(|[r, g, b, a]| [*b, *g, *r, *a].map(|v| (v * 255.0).round() as u8)).collect()
 }
 
-struct Canvas {
+/// Простая картинка: ею же рисуется курсор.
+pub struct Canvas {
     size: [i32; 2],
-    px: Vec<[f32; 4]>,
+    /// Цвет уже умножен на прозрачность.
+    pub px: Vec<[f32; 4]>,
 }
 
 impl Canvas {
+    pub fn new(size: [i32; 2]) -> Self {
+        Canvas { size, px: vec![[0.0; 4]; (size[0] * size[1]) as usize] }
+    }
+
     fn blend(&mut self, x: i32, y: i32, c: Color, cover: f32) {
         if x < 0 || y < 0 || x >= self.size[0] || y >= self.size[1] {
             return;
@@ -303,7 +309,7 @@ impl Canvas {
     }
 
     /// Плашка со скошенными боками: верх сдвинут вправо на `skew`. Края сглажены.
-    fn slab(&mut self, [x, y, w, h]: [f32; 4], skew: f32, c: Color) {
+    pub fn slab(&mut self, [x, y, w, h]: [f32; 4], skew: f32, c: Color) {
         const SUB: i32 = 4;
         for py in y.floor() as i32..(y + h).ceil() as i32 {
             for px in x.floor() as i32..(x + w + skew).ceil() as i32 {

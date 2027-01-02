@@ -4,6 +4,7 @@
 mod apps;
 mod autostart;
 mod capture;
+mod cursor;
 mod editor;
 mod folder;
 mod gallery;
@@ -23,7 +24,7 @@ mod update;
 mod wgc;
 
 use capture::Shot;
-use gfx::Gfx;
+use gfx::{Gfx, Look};
 use gallery::{Choice, Gallery};
 use launcher::{Action, Launcher};
 use global_hotkey::{
@@ -71,7 +72,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     platform::windows::WindowAttributesExtWindows,
-    window::{CursorIcon, Icon, Window, WindowId, WindowLevel},
+    window::{Cursor, CursorIcon, CustomCursor, Icon, Window, WindowId, WindowLevel},
 };
 
 /// Окно на строку выше экрана: иначе драйвер включает эксклюзивный
@@ -179,6 +180,8 @@ struct App {
     last: Option<(i32, i32, u32, u32)>,
     /// Цвет и толщина пометок, выбранные в прошлый раз.
     pen: editor::Pen,
+    /// Прицел и то, для каких цветов и масштаба он нарисован.
+    cross: Option<(Look, f32, CustomCursor)>,
     /// Громкость, которую человек уже слышал: новую надо показать.
     heard: f32,
     worker: Option<JoinHandle<()>>,
@@ -413,6 +416,20 @@ impl App {
             self.open_panel(el)?;
         }
         Ok(())
+    }
+
+    /// Готовит прицел под нынешние цвета и монитор.
+    fn draw_cross(&mut self, el: &ActiveEventLoop) {
+        let look = self.settings.style.look();
+        let unit = capture::monitor_under_cursor().map_or(1.0, |(_, m)| (m.bottom - m.top) as f32 / 1080.0);
+        if self.cross.as_ref().is_some_and(|(l, u, _)| (*l, *u) == (look, unit)) {
+            return;
+        }
+        let (rgba, side) = cursor::picture(&look, unit);
+        // Не вышло — останется системный крестик.
+        self.cross = CustomCursor::from_rgba(rgba, side, side, side / 2, side / 2)
+            .ok()
+            .map(|source| (look, unit, el.create_custom_cursor(source)));
     }
 
     fn open_menu(&self) {
@@ -861,7 +878,7 @@ impl App {
 
     /// Снимает, когда только что спрятанное окно точно исчезнет с экрана.
     fn shoot_soon(&self) {
-        hook::block_win(true);
+        hook::lock(true);
         let p = self.proxy.clone();
         thread::spawn(move || {
             unsafe { DwmFlush() };
@@ -930,7 +947,7 @@ impl App {
     }
 
     fn shoot(&mut self) -> Result<(), String> {
-        hook::block_win(true); // до захвата экрана: он занимает время
+        hook::lock(true); // до захвата экрана: он занимает время
         if self.cut_short() {
             self.shoot_soon();
             return Ok(());
@@ -989,7 +1006,7 @@ impl App {
             overlay.allow_site();
         }
         gl.gfx.set_shot(&shot.bgra, shot.w, shot.h);
-        gl.window.set_cursor(CursorIcon::Crosshair);
+        gl.window.set_cursor(styled(CursorIcon::Crosshair, &self.cross));
         cloak(&gl.window, true);
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
@@ -1003,7 +1020,7 @@ impl App {
             cloak(&gl.window, false);
             gl.window.focus_window();
             // Ещё раз: пока окно было скрыто, вид курсора выбирала другая программа.
-            gl.window.set_cursor(CursorIcon::Crosshair);
+            gl.window.set_cursor(styled(CursorIcon::Crosshair, &self.cross));
         }
     }
 
@@ -1024,7 +1041,7 @@ impl App {
         if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
             // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
             s.clipped = true;
-            hook::block_win(false);
+            hook::lock(false);
             // Окно переезжает целиком. Обрезать его мало: мышь обрезка пропускает, а на экране
             // поверх программ остаётся застывший снимок.
             s.cover = m;
@@ -1086,7 +1103,7 @@ impl App {
             s.windows.give_back();
         }
         gl.window.set_visible(false);
-        hook::block_win(false);
+        hook::lock(false);
         if let Some(panel) = &mut self.panel {
             // Снимок остаётся на видеокарте: лаунчер показывает теперь его.
             panel.ui.set_shot(s.overlay.screen(), self.settings.style);
@@ -1190,6 +1207,14 @@ fn arrow(key: PhysicalKey) -> Option<[i32; 2]> {
         PhysicalKey::Code(KeyCode::ArrowDown) => [0, 1],
         _ => return None,
     })
+}
+
+/// Вместо системного крестика — свой прицел; остальные курсоры подсказывают, что можно сделать.
+fn styled(icon: CursorIcon, cross: &Option<(Look, f32, CustomCursor)>) -> Cursor {
+    match cross {
+        Some((_, _, c)) if icon == CursorIcon::Crosshair => c.clone().into(),
+        _ => icon.into(),
+    }
 }
 
 /// Ставит окно на часть снимка.
@@ -1296,8 +1321,9 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, event: Event) {
         match event {
             Event::Shoot => {
+                self.draw_cross(el);
                 if let Err(e) = self.shoot() {
-                    hook::block_win(false);
+                    hook::lock(false);
                     self.restore_panel();
                     error(&format!("Снимок не получился: {e}"));
                 }
@@ -1489,7 +1515,7 @@ impl ApplicationHandler<Event> for App {
             _ => {}
         }
         if let Some(gl) = &self.gl {
-            gl.window.set_cursor(s.overlay.cursor());
+            gl.window.set_cursor(styled(s.overlay.cursor(), &self.cross));
         }
         if selecting {
             self.pen = s.overlay.editor.pen;
@@ -1598,6 +1624,7 @@ fn main() {
         away: false,
         last: None,
         pen: editor::Pen::default(),
+        cross: None,
         heard: 0.0,
         worker: None,
         hotkeys: None,
