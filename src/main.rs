@@ -882,6 +882,7 @@ impl App {
 
     /// Снимает, когда только что спрятанное окно точно исчезнет с экрана.
     fn shoot_soon(&self) {
+        hook::block_win(true);
         let p = self.proxy.clone();
         thread::spawn(move || {
             unsafe { DwmFlush() };
@@ -950,6 +951,7 @@ impl App {
     }
 
     fn shoot(&mut self) -> Result<(), String> {
+        hook::block_win(true); // до захвата экрана: он занимает время
         if self.cut_short() {
             self.shoot_soon();
             return Ok(());
@@ -1017,7 +1019,6 @@ impl App {
         for _ in 0..2 {
             place(&gl.window, &shot);
         }
-        hook::block_win(true);
         self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
         self.draw();
         if let Some(gl) = &self.gl {
@@ -1302,6 +1303,7 @@ impl ApplicationHandler<Event> for App {
         match event {
             Event::Shoot => {
                 if let Err(e) = self.shoot() {
+                    hook::block_win(false);
                     self.restore_panel();
                     error(&format!("Снимок не получился: {e}"));
                 }

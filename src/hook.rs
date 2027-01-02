@@ -25,6 +25,11 @@ use windows_sys::Win32::{
 static KEY: AtomicU32 = AtomicU32::new(0);
 /// Не пускать клавишу Win: «Пуск» открылся бы поверх выбора области.
 static NO_WIN: AtomicBool = AtomicBool::new(false);
+/// Когда нажали клавишу снимка, если программа до него ещё не дошла; 0 — не ждём.
+/// Экран снимается не мгновенно, и Win, нажатая в это время, тоже открыла бы «Пуск».
+static ASKED: AtomicU32 = AtomicU32::new(0);
+/// Дольше снимка не ждём: программа занята другим, и клавишу Win пора вернуть.
+const ASKED_FOR: u32 = 3000;
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Повторы при удержании идут чаще. Пауза дольше — отпускание прошло мимо нас.
 const REPEAT_GAP: u32 = 1100;
@@ -67,7 +72,31 @@ pub fn disarm() {
 }
 
 pub fn block_win(on: bool) {
-    NO_WIN.store(on, Relaxed);
+    let before = NO_WIN.swap(on, Relaxed);
+    ASKED.store(0, Relaxed);
+    if on && !before {
+        spoil_held_win();
+    }
+}
+
+/// Win зажали ещё до снимка — её отпускание открыло бы «Пуск». Windows не делает этого,
+/// если между нажатием и отпусканием была другая клавиша: посылаем ту, что ничего не значит.
+fn spoil_held_win() {
+    const NOTHING: VIRTUAL_KEY = 0xE8;
+    if [VK_LWIN, VK_RWIN].iter().all(|k| unsafe { GetAsyncKeyState(*k as i32) } >= 0) {
+        return;
+    }
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: NOTHING, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    };
+    let keys = [key(0), key(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+/// Снимок идёт или вот-вот начнётся.
+fn win_blocked(taking: bool, asked: u32, time: u32) -> bool {
+    taking || asked != 0 && time.wrapping_sub(asked) < ASKED_FOR
 }
 
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -77,10 +106,12 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         let verdict = STATE.with_borrow_mut(|s| {
             let s = s.as_mut()?;
             if let Some(i) = [VK_LWIN, VK_RWIN].iter().position(|w| *w as u32 == k.vkCode) {
-                return Some(s.wins[i].win(NO_WIN.load(Relaxed), k.vkCode, down, k.time));
+                let block = win_blocked(NO_WIN.load(Relaxed), ASKED.load(Relaxed), k.time);
+                return Some(s.wins[i].win(block, k.vkCode, down, k.time));
             }
             let v = s.press.step(KEY.load(Relaxed), k.vkCode, down, k.time, no_modifiers);
             if v == Verdict::Shoot {
+                ASKED.store(k.time.max(1), Relaxed); // до события: иначе отметка пережила бы снимок
                 (s.shoot)();
             }
             Some(v)
@@ -238,6 +269,15 @@ mod tests {
         assert_eq!(p.win(false, win, true, 300), Swallow, "снимок закончен, клавиша ещё зажата");
         assert_eq!(p.win(false, win, false, 310), Swallow);
         assert_eq!(p.win(false, win, true, 320), Pass);
+    }
+
+    #[test]
+    fn win_is_blocked_before_the_shot_starts() {
+        assert!(!win_blocked(false, 0, 100));
+        assert!(win_blocked(true, 0, 100));
+        assert!(win_blocked(false, 100, 100), "обе клавиши нажали разом");
+        assert!(win_blocked(false, u32::MAX - 10, 50), "счётчик времени начался заново");
+        assert!(!win_blocked(false, 100, 100 + ASKED_FOR), "снимок так и не начался");
     }
 
     #[test]
