@@ -1002,6 +1002,8 @@ impl App {
             gl.gfx.finish();
             cloak(&gl.window, false);
             gl.window.focus_window();
+            // Ещё раз: пока окно было скрыто, вид курсора выбирала другая программа.
+            gl.window.set_cursor(CursorIcon::Crosshair);
         }
     }
 
@@ -1407,6 +1409,9 @@ impl ApplicationHandler<Event> for App {
                     s.overlay.jump(if y < 0.0 { 1 } else { -1 });
                 }
             }
+            // Клавиши, зажатые ещё до открытия: ими запускали снимок, а не командовали оверлеем.
+            // Иначе сочетание с «1» сразу включало бы стрелку, а Enter в лаунчере снимал весь экран.
+            WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             // Пока печатают подпись, все клавиши — её, вместе с повторами при удержании.
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && s.overlay.is_typing() =>
