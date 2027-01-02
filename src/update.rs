@@ -65,7 +65,7 @@ fn attempt(exe: &Path, install: bool, report: &impl Fn(State)) -> Result<State, 
     result.map(|()| State::Ready(release.version))
 }
 
-fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
