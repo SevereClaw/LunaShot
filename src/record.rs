@@ -94,10 +94,15 @@ unsafe fn run(job: Job, order: &AtomicU8, done: impl FnOnce(Outcome)) {
     DwmFlush();
     let result = film(&job, order, &screen);
     let outcome = output::deliver_gif(&job.root, &job.app, result);
-    let status = crate::describe(&outcome);
-    let (ok, file) = (status.ok, outcome.file.as_ref().ok().cloned());
+    let (title, detail) = match (&outcome.file, &outcome.clipboard) {
+        (Ok(_), Ok(())) => ("СОХРАНЕНО", "В буфере обмена   /   щелчок — показать в папке".to_string()),
+        (Ok(_), Err(_)) => ("СОХРАНЕНО", "Буфер обмена занят   /   щелчок — показать в папке".to_string()),
+        (Err(e), _) => ("НЕ СОХРАНЕНО", e.clone()),
+    };
+    let file = outcome.file.as_ref().ok().cloned();
+    let ok = file.is_some();
     done(outcome);
-    screen.plate(&status.title, &status.detail, if ok { 1.0 } else { 0.0 }, if ok { AZURE } else { RED });
+    screen.plate(title, &detail, if ok { 1.0 } else { 0.0 }, if ok { AZURE } else { RED });
     CLICKED.set(false);
     let until = Instant::now() + SHOWN[!ok as usize];
     while Instant::now() < until && order.load(Relaxed) != QUIT {
@@ -479,8 +484,8 @@ fn draw_plate(size: [i32; 2], u: f32, look: &Look, title: &str, detail: &str, pa
     let lean = skew * (h - edge * 2.0) / h;
     c.slab([edge * 1.3, edge, w - skew - edge * 2.6, h - edge * 2.0], lean, ink);
     c.slab([24.0 * u, 15.0 * u, 13.0 * u, 16.0 * u], 4.0 * u, light);
-    let room = w - 50.0 * u - skew;
-    let cut = |s: &str, px: f32| {
+    let cut = |s: &str, x: f32, px: f32| {
+        let room = w - x - skew - 8.0 * u;
         let mut s = s.to_string();
         if width(&s, px) > room {
             while !s.is_empty() && width(&format!("{s}…"), px) > room {
@@ -490,8 +495,8 @@ fn draw_plate(size: [i32; 2], u: f32, look: &Look, title: &str, detail: &str, pa
         }
         s
     };
-    c.text(50.0 * u, 31.0 * u, 24.0 * u, &cut(title, 24.0 * u), white);
-    c.text(20.0 * u, 50.0 * u, 15.0 * u, &cut(detail, 15.0 * u), cyan);
+    c.text(50.0 * u, 31.0 * u, 24.0 * u, &cut(title, 50.0 * u, 24.0 * u), white);
+    c.text(20.0 * u, 50.0 * u, 15.0 * u, &cut(detail, 20.0 * u, 15.0 * u), cyan);
     let long = w - skew - 30.0 * u;
     c.slab([13.0 * u, h - 8.0 * u, long * part.clamp(0.0, 1.0), 3.0 * u], 0.0, azure);
     c.bytes()
@@ -533,11 +538,50 @@ mod tests {
         assert_eq!(clear, 14 * 4);
     }
 
+    /// Плашка поверх области в кадр не попадает, а полупрозрачные окна других программ — попадают.
+    #[test]
+    fn our_signs_are_hidden_but_other_layered_windows_are_not() {
+        let job = Job { x: 500, y: 100, w: 120, h: 80, seconds: 1, root: PathBuf::new(), app: String::new(), look: Look::PLAIN };
+        let size = [120, 80];
+        let color = |bgr: [u8; 3]| [bgr[0], bgr[1], bgr[2], 255].repeat(120 * 80);
+        let settle = || {
+            for _ in 0..25 {
+                unsafe { pump() };
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        unsafe {
+            let Ok(mut gdi) = Gdi::new(&job, (120, 80)) else { return println!("экрана нет, проверять нечего") };
+            let share = |f: Vec<u8>, bgr: [u8; 3]| f.chunks_exact(4).filter(|p| p[..3] == bgr).count() * 100 / (120 * 80);
+            let (green, red) = ([10, 200, 30], [20, 30, 210]);
+            let Some(other) = Signs::window([500, 100, 120, 80], 0, false) else { return println!("окна не создаются") };
+            SetWindowDisplayAffinity(other, WDA_NONE);
+            paint(other, &color(green), size);
+            settle();
+            let seen = share(gdi.frame(false).unwrap(), green);
+            println!("чужое окно видно на {seen}%");
+            assert!(seen > 90);
+            match Signs::window([500, 100, 120, 80], 0, true) {
+                None => println!("эта Windows прятать окна от захвата не умеет"),
+                Some(ours) => {
+                    paint(ours, &color(red), size);
+                    settle();
+                    let f = gdi.frame(false).unwrap();
+                    println!("сквозь нашу плашку видно {}%", share(f.clone(), green));
+                    assert!(share(f.clone(), red) == 0 && share(f, green) > 90);
+                    DestroyWindow(ours);
+                }
+            }
+            DestroyWindow(other);
+        }
+    }
+
     /// Настоящая запись: квадрат ползёт по экрану, рамка и плашка в кадр не попадают.
+    /// Место выбрано в стороне от окон из других проверок: они идут одновременно.
     #[test]
     fn screen_is_recorded() {
         let root = std::env::temp_dir().join(format!("lunashot-record-{}", std::process::id()));
-        let job = || Job { x: 100, y: 100, w: 300, h: 200, seconds: 1, root: root.clone(), app: "Проба".into(), look: Look::PLAIN };
+        let job = || Job { x: 100, y: 400, w: 300, h: 200, seconds: 1, root: root.clone(), app: "Проба".into(), look: Look::PLAIN };
         if let Err(e) = unsafe { Gdi::new(&job(), (300, 200)).and_then(|mut g| g.frame(true)) } {
             return println!("экрана нет, проверять нечего: {e}");
         }
@@ -547,7 +591,7 @@ mod tests {
             const SS_BLACKRECT: u32 = 4;
             let make = |x, w, look| {
                 CreateWindowExW(
-                    WS_EX_TOPMOST, class.as_ptr(), ptr::null(), WS_POPUP | WS_VISIBLE | look, x, 100, w, 200,
+                    WS_EX_TOPMOST, class.as_ptr(), ptr::null(), WS_POPUP | WS_VISIBLE | look, x, 400, w, 200,
                     ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null(),
                 )
             };
@@ -561,7 +605,7 @@ mod tests {
             let started = Instant::now();
             let outcome = loop {
                 let at = 100 + (started.elapsed().as_millis() as i32 / 5).min(250);
-                SetWindowPos(block, HWND_TOPMOST, at, 100, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(block, HWND_TOPMOST, at, 400, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
                 pump();
                 if let Ok(o) = rx.try_recv() {
                     break o;
