@@ -4,6 +4,7 @@
 mod apps;
 mod autostart;
 mod capture;
+mod discord;
 mod editor;
 mod folder;
 mod gallery;
@@ -94,6 +95,10 @@ enum Event {
     OpenSiteFolder,
     /// Отправить на сайт последний снимок.
     ShareLatest,
+    /// Подключить вебхук Discord из буфера обмена.
+    ConnectDiscord,
+    /// Вебхук проверен: его имя или что не так.
+    Discord(Result<String, String>),
     Quit,
     /// Пора проверить обновления.
     Tick,
@@ -375,17 +380,18 @@ impl App {
         let quit = MenuItem::new("Выход", true, None);
         let share = MenuItem::new("Последний снимок — на сайт", true, None);
         let site = MenuItem::new("Снимки на сайте", true, None);
+        let discord = MenuItem::new("Подключить Discord (ссылка из буфера)", true, None);
         let soon = MenuItem::new("Снимок через 3 секунды", true, None);
         let later = MenuItem::new("Снимок через 5 секунд", true, None);
         let errors = MenuItem::new("Журнал ошибок", true, None);
         let menu = Menu::with_items(&[&shoot, &soon, &later, &launcher, &folder]).map_err(|e| e.to_string())?;
         if output::site_linked() {
-            menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site]).map_err(|e| e.to_string())?;
+            menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site, &discord]).map_err(|e| e.to_string())?;
         }
         menu.append_items(&[&PredefinedMenuItem::separator(), &errors, &quit]).map_err(|e| e.to_string())?;
         let (shoot, launcher, folder, quit) =
             (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
-        let (share, site) = (share.into_id(), site.into_id());
+        let (share, site, discord) = (share.into_id(), site.into_id(), discord.into_id());
         let (soon, later, errors) = (soon.into_id(), later.into_id(), errors.into_id());
         let p = self.proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
@@ -405,6 +411,8 @@ impl App {
                 Event::ShareLatest
             } else if e.id == site {
                 Event::OpenSiteFolder
+            } else if e.id == discord {
+                Event::ConnectDiscord
             } else if e.id == quit {
                 Event::Quit
             } else {
@@ -435,6 +443,10 @@ impl App {
         );
         self.register_hotkey();
 
+        let p = self.proxy.clone();
+        discord::start(move |r| {
+            let _ = p.send_event(Event::Discord(r));
+        });
         let p = self.proxy.clone();
         thread::spawn(move || {
             thread::sleep(FIRST_CHECK);
@@ -813,6 +825,7 @@ impl App {
             }
             Choice::Unshare(list) => each(list, &|p| output::unshare(p, &site), "Убрано с сайта"),
         };
+        discord::look();
         self.refresh_gallery();
         if let Some(panel) = &mut self.panel {
             panel.ui.note = Some(note);
@@ -1357,14 +1370,35 @@ impl ApplicationHandler<Event> for App {
                 let sent = output::latest(&self.settings.folder())
                     .ok_or("снимков ещё нет".to_string())
                     .and_then(|f| output::share(&f, &site));
+                discord::look();
                 match sent {
                     // Папка показывает, что именно ушло; лишнее можно тут же удалить.
                     Ok(_) => open_folder(&site),
                     Err(e) => error(&format!("Снимок на сайт не отправлен: {e}")),
                 }
             }
+            Event::ConnectDiscord => match discord::webhook(&output::clipboard_text()) {
+                Some(webhook) => discord::connect(webhook),
+                None => message(
+                    "Если CyberSite работает на другом компьютере, снимки для сайта можно передавать через Discord.\n\n\
+                     1. Создайте закрытый канал, а в его настройках — вебхук (Интеграции).\n\
+                     2. Нажмите «Копировать URL вебхука».\n\
+                     3. Выберите этот пункт меню ещё раз.\n\
+                     4. В настройках CyberSite укажите этот канал.\n\n\
+                     Никому не показывайте ссылку: по ней в канал может писать кто угодно.",
+                    MB_ICONINFORMATION,
+                ),
+            },
+            Event::Discord(Ok(name)) => message(
+                &format!("Discord подключён, вебхук «{name}». Снимки из папки «На сайт» уйдут в его канал."),
+                MB_ICONINFORMATION,
+            ),
+            Event::Discord(Err(e)) => error(&format!("Discord не подключён: {e}")),
             Event::Folder(picked) => self.set_folder(picked),
             Event::Done(outcome) => {
+                if matches!(outcome.site, Some(Ok(()))) {
+                    discord::look();
+                }
                 let style = self.settings.style;
                 let good = outcome.file.is_ok() && outcome.clipboard.is_ok() && !matches!(outcome.site, Some(Err(_)));
                 // Колокольчики — вместе с плашкой «Сохранено», когда стекло уже осыпалось.
