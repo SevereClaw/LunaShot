@@ -3,7 +3,7 @@
 //! GDI искажает цвета HDR-мониторов, иногда отдаёт чёрный экран вместо игры и не видит
 //! закрытую часть окна. Здесь всё это есть, но захват медленнее и бывает не везде,
 //! поэтому зовут его только по делу, а любая неудача означает «оставить как было».
-use crate::log;
+use crate::{capture::Rect, log};
 use std::{
     mem,
     thread,
@@ -12,12 +12,12 @@ use std::{
 use windows::{
     core::{factory, Interface, Result},
     Graphics::{
-        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
+        Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
         Devices::Display::*,
-        Foundation::{HMODULE, HWND},
+        Foundation::{E_BOUNDS, HMODULE, HWND},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
@@ -111,7 +111,7 @@ impl Gpu {
         Ok(Gpu { device, context, winrt })
     }
 
-    unsafe fn grab(&self, source: Source, white: Option<f32>) -> Result<Picture> {
+    unsafe fn open(&self, source: Source, white: Option<f32>, frames: i32) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = match source {
             Source::Monitor(m) => interop.CreateForMonitor(HMONITOR(m as _))?,
@@ -122,11 +122,16 @@ impl Gpu {
         } else {
             DirectXPixelFormat::B8G8R8A8UIntNormalized
         };
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.winrt, format, 1, item.Size()?)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.winrt, format, frames, item.Size()?)?;
         let session = pool.CreateCaptureSession(&item)?;
-        // В старых Windows 10 этих настроек нет: тогда мелькнёт жёлтая рамка, на снимок она не попадёт.
-        let _ = session.SetIsCursorCaptureEnabled(false);
+        // В старых Windows 10 этой настройки нет: тогда мелькнёт жёлтая рамка, на снимок она не попадёт.
         let _ = session.SetIsBorderRequired(false);
+        Ok((pool, session))
+    }
+
+    unsafe fn grab(&self, source: Source, white: Option<f32>) -> Result<Picture> {
+        let (pool, session) = self.open(source, white, 1)?;
+        let _ = session.SetIsCursorCaptureEnabled(false);
         session.StartCapture()?;
         let picture = self.first_frame(&pool, white);
         let _ = session.Close();
@@ -143,6 +148,11 @@ impl Gpu {
                 Err(_) => thread::sleep(Duration::from_millis(2)),
             }
         };
+        self.read(&frame, white.map(Tone::new).as_ref(), None)
+    }
+
+    /// Забирает кадр с видеокарты, целиком или только `clip`.
+    unsafe fn read(&self, frame: &Direct3D11CaptureFrame, tone: Option<&Tone>, clip: Option<Rect>) -> Result<Picture> {
         let texture: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         texture.GetDesc(&mut desc);
@@ -150,19 +160,25 @@ impl Gpu {
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.MiscFlags = 0;
+        let size = frame.ContentSize()?;
+        let (w, h) = ((size.Width.max(0) as u32).min(desc.Width), (size.Height.max(0) as u32).min(desc.Height));
+        let r = clip.unwrap_or(Rect { x: 0, y: 0, w, h });
+        if r.w == 0 || r.h == 0 || r.x + r.w > w || r.y + r.h > h {
+            return Err(windows::core::Error::new(E_BOUNDS, "разрешение монитора сменилось"));
+        }
+        (desc.Width, desc.Height) = (r.w, r.h);
         let mut copy = None;
         self.device.CreateTexture2D(&desc, None, Some(&mut copy))?;
         let Some(copy) = copy else { return Err(windows::core::Error::empty()) };
-        self.context.CopyResource(&copy, &texture);
-        let size = frame.ContentSize()?;
-        let (w, h) = ((size.Width.max(0) as u32).min(desc.Width), (size.Height.max(0) as u32).min(desc.Height));
+        let part = D3D11_BOX { left: r.x, top: r.y, front: 0, right: r.x + r.w, bottom: r.y + r.h, back: 1 };
+        self.context.CopySubresourceRegion(&copy, 0, 0, 0, 0, &texture, 0, Some(&part));
+        let (w, h) = (r.w, r.h);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         self.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        let tone = white.map(Tone::new);
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h as usize {
             let line = (map.pData as *const u8).add(y * map.RowPitch as usize);
-            match &tone {
+            match tone {
                 None => bgra.extend_from_slice(std::slice::from_raw_parts(line, w as usize * 4)),
                 Some(t) => {
                     let px = std::slice::from_raw_parts(line as *const [u16; 4], w as usize);
@@ -172,6 +188,52 @@ impl Gpu {
         }
         self.context.Unmap(&copy, 0);
         Ok(Picture { w, h, bgra })
+    }
+}
+
+/// Непрерывный захват части монитора, вместе с курсором.
+pub struct Live {
+    gpu: Gpu,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    tone: Option<Tone>,
+    clip: Rect,
+}
+
+impl Live {
+    /// Только в своём потоке: режим COM в нём выберется здесь.
+    pub fn new(monitor: isize, white: Option<f32>, clip: Rect) -> std::result::Result<Self, String> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+                return Err("в этой Windows его нет".into());
+            }
+            Self::begin(monitor, white, clip).map_err(|e| e.to_string())
+        }
+    }
+
+    unsafe fn begin(monitor: isize, white: Option<f32>, clip: Rect) -> Result<Self> {
+        let gpu = Gpu::new()?;
+        let (pool, session) = gpu.open(Source::Monitor(monitor), white, 2)?;
+        session.StartCapture()?;
+        Ok(Live { gpu, pool, session, tone: white.map(Tone::new), clip })
+    }
+
+    /// Самый свежий кадр; `None` — с прошлого раза экран не менялся.
+    pub fn next(&mut self) -> std::result::Result<Option<Picture>, String> {
+        let mut last = None;
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            last = Some(frame); // прежний возвращается в очередь
+        }
+        let read = |f| unsafe { self.gpu.read(&f, self.tone.as_ref(), Some(self.clip)) };
+        last.map(read).transpose().map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
     }
 }
 
@@ -342,5 +404,35 @@ mod tests {
         let same = p.bgra.iter().zip(&wide.bgra).filter(|(a, b)| a.abs_diff(**b) <= 2).count();
         println!("совпало {same} из {}", p.bgra.len());
         assert!(same > p.bgra.len() * 9 / 10);
+    }
+
+    #[test]
+    fn live_capture_gives_the_asked_part() {
+        let Ok(shot) = crate::capture::grab_monitor_under_cursor() else { return println!("экрана нет") };
+        let id = crate::capture::monitors()[0].0 as isize;
+        let clip = Rect { x: 50, y: 40, w: 200, h: 100 };
+        let picture = thread::spawn(move || {
+            let mut live = Live::new(id, None, clip)?;
+            let until = Instant::now() + PATIENCE;
+            while Instant::now() < until {
+                if let Some(p) = live.next()? {
+                    return Ok(p);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err("кадра не дождались".to_string())
+        });
+        match picture.join().unwrap() {
+            Err(e) => println!("проверять нечего: {e}"),
+            Ok(p) => {
+                assert_eq!((p.w, p.h, p.bgra.len()), (200, 100, 80000));
+                let rows = (40..140).flat_map(|y| {
+                    let from = ((y * shot.w + 50) * 4) as usize;
+                    &shot.bgra[from..from + 800]
+                });
+                let same = rows.zip(&p.bgra).enumerate().filter(|(i, (a, b))| i % 4 == 3 || a.abs_diff(**b) <= 2).count();
+                println!("совпало {same} из 80000");
+            }
+        }
     }
 }

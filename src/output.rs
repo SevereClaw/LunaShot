@@ -1,5 +1,5 @@
 //! Сохранение в PNG по папкам и копирование в буфер обмена.
-use crate::{captions, discord, log};
+use crate::{captions, discord, log, reel};
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use std::{
     borrow::Cow,
@@ -48,12 +48,16 @@ pub fn site_linked() -> bool {
     dirs::config_dir().is_some_and(|d| d.join("CyberSite").is_dir()) || discord::connected()
 }
 
-/// Самый новый снимок.
-pub fn latest(root: &Path) -> Option<PathBuf> {
-    shots(root).into_iter().next()
+pub fn is_gif(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "gif")
 }
 
-/// Все снимки от новых к старым: в папках месяцев и в корне, где лежат снимки прежних версий.
+/// Самый новый снимок. Записи не в счёт: сайт принимает только картинки.
+pub fn latest(root: &Path) -> Option<PathBuf> {
+    shots(root).into_iter().find(|p| !is_gif(p))
+}
+
+/// Все снимки и записи от новых к старым: в папках месяцев и в корне, где лежат снимки прежних версий.
 /// Они уходят на сайт, поэтому чужие папки и файлы с другими именами не в счёт.
 pub fn shots(root: &Path) -> Vec<PathBuf> {
     let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
@@ -65,7 +69,7 @@ pub fn shots(root: &Path) -> Vec<PathBuf> {
     let shot = |p: &PathBuf| {
         let name = name(p);
         let stamp = name.get(..19).unwrap_or_default();
-        p.is_file() && name.ends_with(".png") && NaiveDateTime::parse_from_str(stamp, STAMP).is_ok()
+        p.is_file() && (name.ends_with(".png") || is_gif(p)) && NaiveDateTime::parse_from_str(stamp, STAMP).is_ok()
     };
     let programs = list(root).filter(month).flat_map(|m| list(&m)).filter(|p| p.is_dir());
     let filed = programs.flat_map(|d| list(&d));
@@ -101,6 +105,14 @@ pub fn read_png(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((buf, info.width, info.height))
 }
 
+/// Снимок или первый кадр записи.
+pub fn read_picture(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    if !is_gif(path) {
+        return read_png(path);
+    }
+    File::open(path).map_err(|e| e.to_string()).and_then(|f| reel::first_frame(BufReader::new(f)))
+}
+
 /// Уменьшает картинку, чтобы она вошла в `max`; пиксели усредняются.
 pub fn shrink(rgba: &[u8], w: u32, h: u32, max: (u32, u32)) -> (Vec<u8>, u32, u32) {
     let k = (max.0 as f32 / w as f32).min(max.1 as f32 / h as f32);
@@ -109,6 +121,11 @@ pub fn shrink(rgba: &[u8], w: u32, h: u32, max: (u32, u32)) -> (Vec<u8>, u32, u3
     }
     let side = |v: u32, max: u32| ((v as f32 * k).round() as u32).clamp(1, max);
     let (nw, nh) = (side(w, max.0), side(h, max.1));
+    (squeeze(rgba, w, h, nw, nh), nw, nh)
+}
+
+/// Уменьшает картинку ровно до `nw` × `nh`.
+pub fn squeeze(rgba: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
     let mut sum = vec![[0u32; 5]; (nw * nh) as usize];
     for (y, row) in rgba.chunks_exact(w as usize * 4).enumerate() {
         let to = (y as u64 * nh as u64 / h as u64) as usize * nw as usize;
@@ -120,7 +137,7 @@ pub fn shrink(rgba: &[u8], w: u32, h: u32, max: (u32, u32)) -> (Vec<u8>, u32, u3
             s[4] += 1;
         }
     }
-    (sum.iter().flat_map(|s| [0, 1, 2, 3].map(|i| (s[i] / s[4].max(1)) as u8)).collect(), nw, nh)
+    sum.iter().flat_map(|s| [0, 1, 2, 3].map(|i| (s[i] / s[4].max(1)) as u8)).collect()
 }
 
 /// Программа снимка — папка, в которой он лежит: «2026-12 Декабрь\Chrome». У снимков прежних версий её нет.
@@ -169,8 +186,9 @@ pub fn clipboard_text() -> String {
 }
 
 /// Один снимок копируется картинкой, несколько — файлами: картинка в буфере бывает только одна.
+/// Запись — всегда файлом: картинкой она перестала бы двигаться.
 pub fn copy_shots(list: &[PathBuf]) -> Result<(), String> {
-    if let [one] = list {
+    if let [one] = list.iter().filter(|_| !list.iter().any(|p| is_gif(p))).collect::<Vec<_>>()[..] {
         let (rgba, w, h) = read_png(one)?;
         return copy_image(&rgba, w, h);
     }
@@ -202,17 +220,33 @@ pub fn deliver(root: &Path, rgba: Vec<u8>, w: u32, h: u32, app: &str, to_site: b
     Outcome { file, clipboard, site }
 }
 
+/// Сохраняет запись и кладёт в буфер её файл.
+pub fn deliver_gif(root: &Path, app: &str, gif: Result<Vec<u8>, String>) -> Outcome {
+    let write = |gif: Vec<u8>| store(root, app, Local::now(), "gif", |mut f| f.write_all(&gif).map_err(|e| e.to_string()));
+    let file = gif.and_then(write);
+    let clipboard = match &file {
+        Ok(f) => copy_shots(std::slice::from_ref(f)),
+        Err(_) => Err("записи нет".into()),
+    };
+    Outcome { file, clipboard, site: None }
+}
+
 fn save(root: &Path, app: &str, at: DateTime<Local>, rgba: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
+    store(root, app, at, "png", |f| write_png(f, rgba, w, h))
+}
+
+/// Новый файл в папке месяца и программы.
+fn store(root: &Path, app: &str, at: DateTime<Local>, kind: &str, write: impl FnOnce(File) -> Result<(), String>) -> Result<PathBuf, String> {
     let dir = root.join(shelf(at, app));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stamp = at.format(STAMP).to_string();
     // create_new: существующий файл никогда не перезаписывается.
     for n in 0..1000 {
-        let name = if n == 0 { format!("{stamp}.png") } else { format!("{stamp}_{n}.png") };
+        let name = if n == 0 { format!("{stamp}.{kind}") } else { format!("{stamp}_{n}.{kind}") };
         let path = dir.join(name);
         match File::options().write(true).create_new(true).open(&path) {
             Ok(f) => {
-                return match write_png(f, rgba, w, h) {
+                return match write(f) {
                     Ok(()) => Ok(path),
                     Err(e) => {
                         let _ = fs::remove_file(&path); // недописанный файл
@@ -289,6 +323,20 @@ mod tests {
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03.png"));
         assert_eq!(shot("Chrome"), month.join("Chrome").join("2026-03-09_01-02-03_1.png"));
         assert_eq!(shot("Рабочий стол"), month.join("Рабочий стол").join("2026-03-09_01-02-03.png"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recordings_are_listed_but_never_go_to_the_site() {
+        let root = std::env::temp_dir().join(format!("lunashot-gif-{}", std::process::id()));
+        let at = |h| Local.with_ymd_and_hms(2026, 3, 9, h, 2, 3).unwrap();
+        let shot = save(&root, "Chrome", at(1), &[9, 9, 9, 255], 1, 1).unwrap();
+        let gif = store(&root, "Chrome", at(2), "gif", |_| Ok(())).unwrap();
+        assert!(gif.ends_with("2026-03 Март/Chrome/2026-03-09_02-02-03.gif"));
+        assert_eq!(shots(&root), [gif.clone(), shot.clone()]);
+        assert_eq!(latest(&root), Some(shot));
+        assert!(store(&root, "Chrome", at(3), "gif", |_| Err("диск полон".into())).is_err());
+        assert_eq!(shots(&root).len(), 2, "недописанного файла нет");
         fs::remove_dir_all(root).unwrap();
     }
 

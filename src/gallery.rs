@@ -3,6 +3,7 @@ use crate::{
     captions,
     gfx::{fade, Face, Fill, Gfx, Xf},
     launcher::fit,
+    output::is_gif,
     scene::{AZURE, CYAN, INK, NAVY, WHITE},
 };
 use std::{
@@ -222,9 +223,9 @@ impl Gallery {
         }
     }
 
-    /// Выбранные снимки по порядку, и нужно ли их убирать с сайта (все уже там).
+    /// Выбранные снимки по порядку, без записей: сайт их не принимает. И нужно ли их убирать с сайта (все уже там).
     fn chosen(&self) -> (Vec<PathBuf>, bool) {
-        let all: Vec<_> = self.shots.iter().filter(|p| self.picked.contains(*p)).cloned().collect();
+        let all: Vec<_> = self.shots.iter().filter(|p| self.picked.contains(*p) && !is_gif(p)).cloned().collect();
         let new: Vec<_> = all.iter().filter(|p| !self.on_site.contains(&name(p))).cloned().collect();
         if new.is_empty() { (all, true) } else { (new, false) }
     }
@@ -276,9 +277,9 @@ impl Gallery {
         }
     }
 
-    /// Подпись бывает у одного снимка: выбранного или того, что под рамкой.
+    /// Подпись бывает у одного снимка: выбранного или того, что под рамкой. Она для сайта, записям ни к чему.
     fn start_typing(&mut self) {
-        if let Some([one]) = self.subject().as_deref() {
+        if let Some([one]) = self.subject().as_deref().filter(|l| !l.iter().any(|p| is_gif(p))) {
             let text = self.captions.get(&name(one)).cloned().unwrap_or_default();
             self.typing = Some((one.clone(), text));
             self.focus = Save;
@@ -435,7 +436,7 @@ impl Gallery {
         self.draw_button(g, Back, "НАЗАД", true);
         self.draw_button(g, Open, if self.picked.len() == 1 { "ОТКРЫТЬ" } else { "ОТКРЫТЬ ПАПКУ" }, true);
         self.draw_button(g, Trash, "УДАЛИТЬ", !self.picked.is_empty());
-        self.draw_button(g, Label, "ПОДПИСАТЬ", self.picked.len() == 1);
+        self.draw_button(g, Label, "ПОДПИСАТЬ", self.picked.len() == 1 && !self.picked.iter().any(|p| is_gif(p)));
         let (list, remove) = self.chosen();
         let text = match list.len() {
             _ if !self.linked => "НАСТРОИТЬ ОТПРАВКУ".to_string(),
@@ -513,6 +514,10 @@ impl Gallery {
             let tw = g.text_width(Face::Semi, 24.0, text);
             g.text(id, x + (w - tw) * 0.5, y + h * 0.5 + 8.0, Face::Semi, 24.0, text, fade(WHITE, 0.6));
         }
+        if is_gif(path) {
+            g.slab(id, x + 8.0, y + h - 32.0, 50.0, 24.0, 6.0, AZURE);
+            g.text(id, x + 18.0, y + h - 13.0, Face::Black, 21.0, "GIF", WHITE);
+        }
         if let Some(text) = self.captions.get(&name(path)) {
             g.rect(x, y, x + w, y + 28.0, fade(INK, 0.82));
             let room = w - if picked { 58.0 } else { 20.0 };
@@ -544,6 +549,18 @@ mod tests {
     }
     fn gallery(n: usize) -> Gallery {
         Gallery::new((0..n).map(shot).collect(), HashSet::new(), true)
+    }
+    #[test]
+    fn recordings_stay_off_the_site() {
+        let gif = shot(0).with_extension("gif");
+        let mut g = Gallery::new(vec![gif.clone(), shot(1)], HashSet::new(), true);
+        click(&mut g, Shot(0));
+        assert_eq!(click(&mut g, Site), None);
+        click(&mut g, Label);
+        assert!(!g.is_typing());
+        click(&mut g, Shot(1));
+        assert_eq!(click(&mut g, Site), Some(Choice::Share(vec![shot(1)])));
+        assert_eq!(click(&mut g, Trash), Some(Choice::Trash(vec![gif, shot(1)])));
     }
     fn click(g: &mut Gallery, t: Target) -> Option<Choice> {
         let [x, y, w, h] = g.area(t);

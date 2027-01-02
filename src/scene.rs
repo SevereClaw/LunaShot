@@ -145,6 +145,8 @@ pub struct Overlay {
     hint: String,
     /// Отправить снимок на сайт. `None` — отправлять некому, и клавиши нет.
     site: Option<bool>,
+    /// Вместо снимка записать GIF такой длины, в секундах.
+    gif: Option<u64>,
     /// Пометки и всё, что с ними делают.
     pub editor: Editor,
     /// Кнопка панели, на которой нажали мышь.
@@ -180,6 +182,7 @@ impl Overlay {
             phase: Phase::Select,
             hint,
             site: None,
+            gif: None,
             editor: Editor::default(),
             armed: None,
             bar: 0.0,
@@ -243,6 +246,7 @@ impl Overlay {
     /// Выбирает инструмент; та же клавиша ещё раз возвращает к выбору области.
     pub fn pick_tool(&mut self, tool: Tool) {
         if self.selecting() && self.drag.is_none() && self.hold.is_none() {
+            self.gif = None; // пометки — для снимка
             self.editor.pick(Some(tool).filter(|_| self.editor.tool != Some(tool)));
         }
     }
@@ -283,7 +287,11 @@ impl Overlay {
 
     fn push(&mut self, b: Button) -> Option<Rect> {
         match b {
-            Button::Area => self.editor.pick(None),
+            Button::Area => {
+                self.gif = None;
+                self.editor.pick(None);
+            }
+            Button::Gif => self.toggle_gif(),
             Button::Tool(t) => self.pick_tool(t),
             Button::Paint(i) => self.editor.paint(i),
             Button::Thinner => self.editor.resize(-1.0),
@@ -376,7 +384,28 @@ impl Overlay {
     pub fn toggle_site(&mut self) {
         if let (Phase::Select, Some(on)) = (&self.phase, &mut self.site) {
             *on = !*on;
+            self.gif = None; // сайт принимает только снимки
         }
+    }
+
+    /// По кругу: запись на 5 секунд, на 10, снова снимок.
+    pub fn toggle_gif(&mut self) {
+        if !self.selecting() || self.editor.is_dragging() {
+            return;
+        }
+        self.gif = match self.gif {
+            None => Some(5),
+            Some(5) => Some(10),
+            Some(_) => None,
+        };
+        if self.gif.is_some() {
+            self.editor.pick(None);
+            self.site = self.site.map(|_| false);
+        }
+    }
+
+    pub fn gif(&self) -> Option<u64> {
+        self.gif
     }
 
     pub fn to_site(&self) -> bool {
@@ -609,7 +638,8 @@ impl Overlay {
     fn take(&mut self, rect: Rect) -> Rect {
         self.editor.close();
         (self.frame, self.hold) = (None, None);
-        if !self.style.animation {
+        // Записи нужен живой экран: осколки его закрыли бы.
+        if !self.style.animation || self.gif.is_some() {
             self.phase = Phase::Cancel(self.now);
             return rect;
         }
@@ -743,7 +773,10 @@ impl Overlay {
         };
         if let Some((_, label)) = label.filter(|(at, _)| at == m) {
             let [_, y0, x1, y1] = sel;
-            let label = label + if self.to_site() { "   НА САЙТ" } else { "" };
+            let label = match self.gif {
+                Some(seconds) => format!("{label}   GIF {seconds} С"),
+                None => label + if self.to_site() { "   НА САЙТ" } else { "" },
+            };
             let px = 34.0 * u;
             let (lw, lh) = (g.text_width(Face::Black, px, &label) + 44.0 * u, 46.0 * u);
             let lx = (x1 - lw).clamp(8.0 * u, w - lw - 20.0 * u);
@@ -767,7 +800,7 @@ impl Overlay {
         }
         if self.screen() == *m {
             if self.bar > 0.0 && self.selecting() {
-                toolbar::draw(g, [w, h], &self.editor, mouse, out_cubic(self.bar));
+                toolbar::draw(g, [w, h], &self.editor, self.gif.is_some(), mouse, out_cubic(self.bar));
             }
             self.draw_loupe(g, m);
         }
@@ -838,7 +871,7 @@ impl Overlay {
 
     /// Подсказку можно убрать, но об отправке на сайт человек должен знать всегда.
     fn shows_hint(&self) -> bool {
-        self.style.hint || self.to_site()
+        self.style.hint || self.to_site() || self.gif.is_some()
     }
 
     /// Подсказка слева снизу.
@@ -849,6 +882,7 @@ impl Overlay {
         let title = match self.editor.tool {
             Some(tool) => tool.title(),
             None if self.frame.is_some() => "ПОДГОНКА",
+            None if self.gif.is_some() => "ЗАПИСЬ GIF",
             None if self.to_site() => "СНИМОК НА САЙТ",
             None => "ВЫДЕЛИ ОБЛАСТЬ",
         };
@@ -864,6 +898,12 @@ impl Overlay {
             }
             _ if self.frame.is_some() => {
                 format!("ТЯНИ ЗА КРАЙ   /   СТРЕЛКИ — СДВИНУТЬ   /   SHIFT + СТРЕЛКИ — РАЗМЕР   /   ENTER — СНЯТЬ   /   ESC — ЗАНОВО{site}")
+            }
+            _ if self.gif.is_some() => {
+                let seconds = self.gif.unwrap_or_default();
+                let marks = if self.editor.marks().is_empty() { "" } else { "   /   ПОМЕТКИ В ЗАПИСЬ НЕ ПОПАДУТ" };
+                let next = if seconds == 5 { "10 СЕКУНД" } else { "СНИМОК" };
+                format!("ВЫДЕЛИ, ЧТО ЗАПИСАТЬ: {seconds} СЕКУНД   /   G — {next}   /   ESC — ОТМЕНА{marks}")
             }
             None => self.hint.clone(),
             Some(on) => format!("{}   /   S — {}", self.hint, if on { "НЕ НА САЙТ" } else { "НА САЙТ" }),
@@ -1378,6 +1418,33 @@ mod tests {
         o.take_screen().unwrap();
         o.toggle_site();
         assert!(o.to_site(), "снимок уже сделан, передумать поздно");
+    }
+
+    #[test]
+    fn gif_goes_round_and_gives_way_to_the_site_and_marks() {
+        let mut o = overlay();
+        o.style.hint = false;
+        o.allow_site();
+        o.toggle_site();
+        o.toggle_gif();
+        assert!(o.gif() == Some(5) && !o.to_site() && o.shows_hint());
+        o.toggle_gif();
+        assert_eq!(o.gif(), Some(10));
+        o.toggle_gif();
+        assert_eq!(o.gif(), None);
+        o.toggle_gif();
+        o.toggle_site();
+        assert!(o.gif().is_none() && o.to_site());
+        o.toggle_gif();
+        o.pick_tool(Tool::Arrow);
+        assert_eq!(o.gif(), None);
+        o.toggle_gif();
+        assert!(o.editor.tool.is_none());
+        // Осколков нет: экран сразу освобождается для записи.
+        assert_eq!(o.take_screen(), Some(ONE));
+        assert!(o.leaving());
+        o.toggle_gif();
+        assert_eq!(o.gif(), Some(5), "область уже выбрана, передумать поздно");
     }
 
     fn drag(o: &mut Overlay, a: [f32; 2], b: [f32; 2]) -> Rect {

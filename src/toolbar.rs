@@ -11,6 +11,8 @@ pub enum Button {
     /// Выбор области, без пометок.
     Area,
     Tool(Tool),
+    /// Запись вместо снимка.
+    Gif,
     Paint(usize),
     Thinner,
     Thicker,
@@ -45,6 +47,7 @@ pub fn layout(w: f32, h: f32, editing: bool) -> Vec<Spot> {
     };
     let mut first = vec![(Button::Area, 0.0, 74.0)];
     first.extend(Tool::ALL.map(|t| (Button::Tool(t), 4.0, 74.0)));
+    first.push((Button::Gif, 16.0, 84.0));
     row(TOP, TALL, &first);
     if editing {
         let mut second: Vec<_> = (0..PAINTS.len()).map(|i| (Button::Paint(i), 4.0, 42.0)).collect();
@@ -72,6 +75,7 @@ fn title(b: Button) -> String {
         Button::Area => "ВЫБОР ОБЛАСТИ — ESC".into(),
         Button::Tool(Tool::Move) => "ПРАВКА: ДВИГАТЬ И МЕНЯТЬ — 5".into(),
         Button::Tool(t) => format!("{} — {}", t.title(), Tool::ALL.iter().position(|o| *o == t).unwrap_or(0) + 1),
+        Button::Gif => "ЗАПИСЬ GIF: 5 ИЛИ 10 СЕКУНД — G".into(),
         Button::Paint(_) => "ЦВЕТ — C".into(),
         Button::Thinner => "ТОНЬШЕ — КОЛЕСО".into(),
         Button::Thicker => "ТОЛЩЕ — КОЛЕСО".into(),
@@ -81,8 +85,8 @@ fn title(b: Button) -> String {
     }
 }
 
-/// `k` — насколько панель выехала: 0 — за краем, 1 — на месте.
-pub fn draw(g: &mut Gfx, [w, h]: [f32; 2], ed: &Editor, mouse: [f32; 2], k: f32) {
+/// `gif` — включена запись. `k` — насколько панель выехала: 0 — за краем, 1 — на месте.
+pub fn draw(g: &mut Gfx, [w, h]: [f32; 2], ed: &Editor, gif: bool, mouse: [f32; 2], k: f32) {
     let u = unit(w, h);
     let a = k.clamp(0.0, 1.0);
     let spots = layout(w, h, ed.tool.is_some());
@@ -92,7 +96,8 @@ pub fn draw(g: &mut Gfx, [w, h]: [f32; 2], ed: &Editor, mouse: [f32; 2], k: f32)
     for (b, [x0, y0, x1, y1]) in &spots {
         let (y0, y1) = (y0 + lift, y1 + lift);
         let on = match b {
-            Button::Area => ed.tool.is_none(),
+            Button::Area => ed.tool.is_none() && !gif,
+            Button::Gif => gif,
             Button::Tool(t) => ed.tool == Some(*t),
             Button::Paint(i) => ed.pen.paint == *i,
             _ => false,
@@ -199,10 +204,11 @@ fn icon(g: &mut Gfx, b: Button, [cx, cy]: [f32; 2], u: f32, ink: Color, a: f32) 
             g.line(p(-11.0, -11.0), p(11.0, 11.0), t * 1.2, ink);
             g.line(p(11.0, -11.0), p(-11.0, 11.0), t * 1.2, ink);
         }
-        Button::Take => {
+        Button::Take | Button::Gif => {
             let id = Xf::new(0.0, 0.0, 0.0, 1.0);
-            let w = g.text_width(Face::Black, 30.0 * u, "СНЯТЬ");
-            g.text(id, cx - w * 0.5, cy + 10.5 * u, Face::Black, 30.0 * u, "СНЯТЬ", ink);
+            let text = if b == Button::Gif { "GIF" } else { "СНЯТЬ" };
+            let w = g.text_width(Face::Black, 30.0 * u, text);
+            g.text(id, cx - w * 0.5, cy + 10.5 * u, Face::Black, 30.0 * u, text, ink);
         }
     }
 }

@@ -18,6 +18,8 @@ mod marks;
 mod menu;
 mod output;
 mod preview;
+mod record;
+mod reel;
 mod scene;
 mod settings;
 mod site;
@@ -114,6 +116,8 @@ enum Event {
     /// Закрылось окно выбора папки; `None` — передумали.
     Folder(Option<Result<PathBuf, String>>),
     Done(output::Outcome),
+    /// Запись GIF сохранена или не удалась.
+    Recorded(output::Outcome),
 }
 
 struct Gl {
@@ -153,6 +157,8 @@ struct Session {
     ctrl: bool,
     /// После закрытия начать отсчёт на столько секунд.
     timer: Option<u64>,
+    /// После закрытия записать GIF.
+    record: Option<record::Job>,
     /// Впечатанные пометки и что было под каждой, от первой к последней.
     stamped: Vec<(marks::Mark, Option<marks::Patch>)>,
     /// Что было на месте закрытого окна, пока его не пересняли.
@@ -179,6 +185,7 @@ struct App {
     panel: Option<Panel>,
     session: Option<Session>,
     countdown: Option<Countdown>,
+    recording: Option<record::Recording>,
     /// Открыто окно выбора папки.
     choosing: bool,
     /// Пока играл итог, человек ушёл в другую программу: лаунчер вернётся, не отбирая у неё клавиатуру.
@@ -623,8 +630,8 @@ impl App {
 
     /// Возвращает лаунчер, спрятанный на время снимка.
     fn restore_panel(&mut self) {
-        if self.countdown.is_some() {
-            return; // снимок ещё впереди
+        if self.countdown.is_some() || self.recording.is_some() {
+            return; // снимок ещё впереди или идёт запись
         }
         let Some(panel) = self.panel.as_mut().filter(|p| p.hidden) else { return };
         panel.hidden = false;
@@ -824,6 +831,7 @@ impl App {
             Choice::Folder => return open_folder(&self.settings.folder()),
             Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
             Choice::Copy(list) => match (log::check("Снимки не скопировались", output::copy_shots(list)), list.len()) {
+                (Ok(()), 1) if list.iter().any(|p| output::is_gif(p)) => "Запись в буфере обмена, файлом".into(),
                 (Ok(()), 1) => "Снимок в буфере обмена".into(),
                 (Ok(()), n) => format!("В буфере обмена файлы: {n}"),
                 (Err(e), _) => format!("Не скопировалось: {e}"),
@@ -879,7 +887,7 @@ impl App {
         while let Some(path) = gallery.wanted() {
             let p = self.proxy.clone();
             thread::spawn(move || {
-                let picture = output::read_png(&path)
+                let picture = output::read_picture(&path)
                     .map(|(rgba, w, h)| output::shrink(&rgba, w, h, Gfx::THUMB));
                 let _ = p.send_event(Event::Thumb(path, picture));
             });
@@ -902,7 +910,7 @@ impl App {
     /// Новая версия уже на месте старой: переходим на неё, когда никому не помешаем.
     fn restart_if_idle(&mut self, el: &ActiveEventLoop) {
         let ready = matches!(self.update, update::State::Ready(_));
-        if ready && self.session.is_none() && self.countdown.is_none() && self.panel.is_none() && !self.choosing {
+        if ready && self.session.is_none() && self.countdown.is_none() && self.recording.is_none() && self.panel.is_none() && !self.choosing {
             self.restart(el);
         }
     }
@@ -940,6 +948,9 @@ impl App {
     }
 
     fn start_countdown(&mut self, seconds: u64) {
+        if self.recording.is_some() {
+            return; // плашка отсчёта попала бы в запись
+        }
         self.cut_short();
         let (Some(gl), None, None) = (&self.gl, &self.session, &self.countdown) else { return };
         let Some((_, m)) = capture::monitor_under_cursor() else { return };
@@ -995,6 +1006,11 @@ impl App {
     }
 
     fn shoot(&mut self) -> Result<(), String> {
+        if let Some(recording) = &self.recording {
+            recording.stop(); // та же клавиша заканчивает запись
+            hook::lock(false);
+            return Ok(());
+        }
         hook::lock(true); // до захвата экрана: он занимает время
         if self.cut_short() {
             self.shoot_soon();
@@ -1045,6 +1061,9 @@ impl App {
         if free(Code::KeyT) {
             hint += "   /   T — ТАЙМЕР";
         }
+        if free(Code::KeyG) {
+            hint += "   /   G — GIF";
+        }
         overlay.set_pen(self.pen);
         overlay.set_hint(hint + "   /   ESC — ОТМЕНА");
         overlay.attach(panes);
@@ -1061,7 +1080,7 @@ impl App {
         set_shy(&gl.window, false);
         let cover = capture::Rect { x: 0, y: 0, w: shot.w, h: shot.h };
         place(&gl.window, &shot, cover);
-        self.session = Some(Session { shot, windows, overlay, last: None, cover, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
+        self.session = Some(Session { shot, windows, overlay, last: None, cover, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, record: None, stamped: Vec::new(), under: None });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -1130,8 +1149,14 @@ impl App {
         if alive || (s.dismissed && still_held()) {
             gl.window.request_redraw();
         } else {
-            let timer = s.timer;
+            let (timer, record) = (s.timer, s.record.take());
             self.finish();
+            if let Some(job) = record {
+                let (proxy, root) = (self.proxy.clone(), job.root.clone());
+                self.recording = Some(record::Recording::start(job, move |o| {
+                    let _ = proxy.send_event(Event::Recorded(note_failures(&root, o)));
+                }));
+            }
             let _ = self.proxy.send_event(Event::Idle);
             if let Some(seconds) = timer {
                 self.start_countdown(seconds);
@@ -1194,8 +1219,17 @@ impl App {
 
     fn deliver(&mut self, rect: capture::Rect) {
         let (Some(gl), Some(s)) = (&mut self.gl, &mut self.session) else { return };
+        let (left, top) = (s.shot.x + rect.x as i32, s.shot.y + rect.y as i32);
         if !s.overlay.is_whole(rect) {
-            self.last = Some((s.shot.x + rect.x as i32, s.shot.y + rect.y as i32, rect.w, rect.h));
+            self.last = Some((left, top, rect.w, rect.h));
+        }
+        let [x, y] = rect.center();
+        let app = s.overlay.picked.clone();
+        let app = app.unwrap_or_else(|| s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32));
+        if let Some(seconds) = s.overlay.gif() {
+            let (root, look) = (self.settings.folder(), self.settings.style.look());
+            s.record = Some(record::Job { x: left, y: top, w: rect.w, h: rect.h, seconds, root, app, look });
+            return;
         }
         // Закрытое окно переснимается без того, что на нём лежит. С пометками — нет: пока их ставили,
         // в окне могло всё сдвинуться, и размытие оказалось бы не на том месте.
@@ -1207,9 +1241,6 @@ impl App {
             }
         }
         let rgba = s.shot.crop_rgba(rect);
-        let [x, y] = rect.center();
-        let app = s.overlay.picked.clone();
-        let app = app.unwrap_or_else(|| s.windows.name_at(s.shot.x + x as i32, s.shot.y + y as i32));
         let to_site = s.overlay.to_site();
         let proxy = self.proxy.clone();
         let root = self.settings.folder();
@@ -1468,6 +1499,14 @@ impl ApplicationHandler<Event> for App {
                     message(&format!("{}\n{}", s.title, s.detail), MB_ICONERROR); // в журнале это уже есть
                 }
             }
+            Event::Recorded(outcome) => {
+                // Плашку с итогом показывает сам поток записи.
+                self.recording = None;
+                let good = outcome.file.is_ok() && outcome.clipboard.is_ok();
+                self.play(if good { Sound::Saved(0.0) } else { Sound::Failed });
+                self.refresh_gallery();
+                let _ = self.proxy.send_event(Event::Idle);
+            }
             Event::Quit => el.exit(),
         }
     }
@@ -1571,6 +1610,7 @@ impl ApplicationHandler<Event> for App {
                         s.timer = Some(if s.overlay.precise { 5 } else { 3 });
                         s.overlay.cancel();
                     }
+                    _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyG) => s.overlay.toggle_gif(),
                     // По месту на клавиатуре: в русской раскладке это «Ы».
                     _ if event.physical_key == PhysicalKey::Code(KeyCode::KeyS) => s.overlay.toggle_site(),
                     _ => {}
@@ -1597,7 +1637,8 @@ impl ApplicationHandler<Event> for App {
         if let Some(rect) = taken {
             let style = self.settings.style;
             let pitch = self.session.as_ref().map_or(1.0, |s| s.overlay.pitch());
-            self.play(Sound::Take { glass: style.animation.then_some((scene::BURST / style.speed, pitch)) });
+            let breaks = style.animation && self.session.as_ref().is_some_and(|s| s.overlay.gif().is_none());
+            self.play(Sound::Take { glass: breaks.then_some((scene::BURST / style.speed, pitch)) });
             self.deliver(rect);
         } else if selecting && self.session.as_ref().is_some_and(|s| s.overlay.leaving()) {
             self.play(Sound::Cancel);
@@ -1615,6 +1656,9 @@ impl ApplicationHandler<Event> for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.join_worker(); // дождаться записи файла
+        if let Some(recording) = self.recording.take() {
+            recording.close();
+        }
         update::settle();
         self.close_panel();
         self.tray = None;
@@ -1686,6 +1730,7 @@ fn main() {
         panel: None,
         session: None,
         countdown: None,
+        recording: None,
         choosing: false,
         away: false,
         last: None,
