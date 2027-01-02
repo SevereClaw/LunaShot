@@ -1,5 +1,5 @@
 //! Сохранение в PNG по папкам и копирование в буфер обмена.
-use crate::discord;
+use crate::{captions, discord, log};
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use std::{
     borrow::Cow,
@@ -123,10 +123,23 @@ pub fn shrink(rgba: &[u8], w: u32, h: u32, max: (u32, u32)) -> (Vec<u8>, u32, u3
     (sum.iter().flat_map(|s| [0, 1, 2, 3].map(|i| (s[i] / s[4].max(1)) as u8)).collect(), nw, nh)
 }
 
+/// Программа снимка — папка, в которой он лежит: «2026-12 Декабрь\Chrome». У снимков прежних версий её нет.
+fn app_of(file: &Path) -> Option<String> {
+    let dir = file.parent()?;
+    let month = dir.parent()?.file_name()?.to_string_lossy().into_owned();
+    let start = month.split(' ').next()?;
+    NaiveDate::parse_from_str(&format!("{start}-01"), "%Y-%m-%d").ok()?;
+    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
 /// Кладёт копию снимка в папку сайта. Через временное имя: CyberSite не увидит недописанный файл.
 pub fn share(file: &Path, dir: &Path) -> Result<PathBuf, String> {
     let to = dir.join(file.file_name().ok_or("у снимка нет имени")?);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Раньше самого снимка: он может уйти сразу. Без имени программы снимок тоже годится.
+    if let (Some(name), Some(app)) = (to.file_name(), app_of(file)) {
+        let _ = log::check("Не записалось, в какой программе снимок", captions::set_app(dir, &name.to_string_lossy(), &app));
+    }
     let tmp = to.with_extension("tmp");
     fs::copy(file, &tmp).and_then(|_| fs::rename(&tmp, &to)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -249,7 +262,10 @@ mod tests {
         assert_eq!(to, site.join(first.file_name().unwrap()));
         assert_eq!(fs::read(&to).unwrap(), fs::read(&first).unwrap());
         share(&first, &site).unwrap(); // второй раз — тот же файл, а не копия
-        assert_eq!(fs::read_dir(&site).unwrap().count(), 1, "временных файлов не осталось");
+        assert_eq!(fs::read_dir(&site).unwrap().count(), 2, "снимок и apps.json, временных файлов не осталось");
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(captions::apps(&site).unwrap()[&name], "Блокнот");
+        assert_eq!(app_of(&dir.join(&name)), None, "снимок прежней версии");
         fs::write(site.join("2030-01-01_00-00-00.png"), "").unwrap();
         assert_eq!(latest(&dir), Some(first.clone()), "папка сайта — не снимок");
         assert_eq!(shots(&dir).len(), 3);
@@ -259,7 +275,7 @@ mod tests {
         assert!(!shared(&site).contains(&copy) && first.exists(), "убрана только копия");
         share(&first, &site).unwrap();
         assert!(share(&dir.join("нет такого.png"), &site).is_err());
-        assert_eq!(fs::read_dir(&site).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&site).unwrap().count(), 3);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(latest(&dir), None);
     }

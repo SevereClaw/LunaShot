@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Сколько последних снимков отправлять: больше сайт не показывает.
-const KEEP: usize = 12;
+const KEEP: usize = 100;
 /// Файл тяжелее уменьшается: больше десяти мегабайт Discord не берёт, сайту хватает и 1600 точек.
 const HEAVY: u64 = 8 << 20;
 const SIDE: u32 = 1600;
@@ -123,7 +123,10 @@ pub fn start(report: impl Fn() + Send + 'static) {
                     return Ok(());
                 }
                 let hook = Hook { agent: update::agent(), url: state.webhook.clone() };
-                captions::load(&folder).and_then(|texts| sync(&folder, &texts, &file, &mut state, &hook))
+                captions::load(&folder).and_then(|texts| {
+                    let apps = captions::apps(&folder).unwrap_or_default(); // без них снимки тоже нужны
+                    sync(&folder, &texts, &apps, &file, &mut state, &hook)
+                })
             });
             wait = if result.is_ok() { LOOK } else { REST };
             // Одна и та же ошибка повторяется каждые пять минут: в журнале хватит одной записи.
@@ -260,8 +263,8 @@ impl State {
 }
 
 trait Channel {
-    /// Отправляет картинку с подписью и возвращает номер сообщения.
-    fn post(&self, name: &str, text: &str, png: &[u8]) -> Result<String, String>;
+    /// Отправляет картинку с подписью и именем программы, возвращает номер сообщения.
+    fn post(&self, name: &str, text: &str, app: &str, png: &[u8]) -> Result<String, String>;
     /// Меняет подпись.
     fn edit(&self, id: &str, text: &str) -> Result<(), String>;
     fn delete(&self, id: &str) -> Result<(), String>;
@@ -269,7 +272,8 @@ trait Channel {
 
 /// Приводит канал в соответствие с папкой. Каждый шаг сразу запоминается.
 fn sync(
-    folder: &Path, texts: &HashMap<String, String>, file: &Path, state: &mut State, channel: &impl Channel,
+    folder: &Path, texts: &HashMap<String, String>, apps: &HashMap<String, String>, file: &Path, state: &mut State,
+    channel: &impl Channel,
 ) -> Result<(), String> {
     let mut names = files(folder)?;
     let gone: Vec<String> = state.sent.keys().filter(|n| !names.contains(n)).cloned().collect();
@@ -300,7 +304,7 @@ fn sync(
                 continue;
             }
         };
-        let id = channel.post(&name, text, &png)?;
+        let id = channel.post(&name, text, apps.get(&name).map_or("", String::as_str), &png)?;
         state.sent.insert(name.clone(), id.into());
         state.say(name, text);
         state.save(file)?;
@@ -365,8 +369,8 @@ impl Hook {
 }
 
 impl Channel for Hook {
-    fn post(&self, name: &str, text: &str, png: &[u8]) -> Result<String, String> {
-        let (kind, body) = form(name, text, png);
+    fn post(&self, name: &str, text: &str, app: &str, png: &[u8]) -> Result<String, String> {
+        let (kind, body) = form(name, text, app, png);
         let text = self
             .agent
             .post(format!("{}?wait=true", self.url))
@@ -400,13 +404,15 @@ fn says(text: &str) -> Value {
     json!({ "content": text, "allowed_mentions": { "parse": [] } })
 }
 
-/// Тело запроса с подписью, одним файлом и его Content-Type.
-fn form(name: &str, text: &str, png: &[u8]) -> (String, Vec<u8>) {
+/// Тело запроса с подписью, одним файлом и его Content-Type. Программа — описание файла.
+fn form(name: &str, text: &str, app: &str, png: &[u8]) -> (String, Vec<u8>) {
+    let mut message = says(text);
+    message["attachments"] = json!([{ "id": 0, "filename": name, "description": app }]);
     let mark = "lunashot-7f3a91c2d4e85b60";
     let head = format!(
         "--{mark}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n\
          --{mark}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n",
-        says(text)
+        message
     );
     let body = [head.as_bytes(), png, format!("\r\n--{mark}--\r\n").as_bytes()].concat();
     (format!("multipart/form-data; boundary={mark}"), body)
@@ -471,7 +477,8 @@ mod tests {
 
     #[test]
     fn form_holds_the_file() {
-        let (kind, body) = form("a.png", "Луна", &[0, 1, 255]);
+        let (kind, body) = form("a.png", "Луна", "Dota 2", &[0, 1, 255]);
+        assert!(String::from_utf8_lossy(&body).contains(r#""description":"Dota 2""#));
         let mark = kind.split_once("boundary=").unwrap().1;
         assert!(body.starts_with(format!("--{mark}\r\n").as_bytes()));
         assert!(body.ends_with([&b"\r\n\r\n\x00\x01\xff\r\n--"[..], mark.as_bytes(), b"--\r\n"].concat().as_slice()));
@@ -485,15 +492,21 @@ mod tests {
         down: Cell<bool>,
     }
 
+    /// Снимок, у которого известна программа.
+    fn first() -> String {
+        "2026-12-25_01-00-02.png".into()
+    }
+
     impl Channel for Fake {
         fn edit(&self, id: &str, text: &str) -> Result<(), String> {
             self.edits.borrow_mut().push((id.into(), text.into()));
             Ok(())
         }
-        fn post(&self, name: &str, _: &str, _: &[u8]) -> Result<String, String> {
+        fn post(&self, name: &str, _: &str, app: &str, _: &[u8]) -> Result<String, String> {
             if self.down.get() {
                 return Err("нет связи".into());
             }
+            assert_eq!(app, if name == first() { "Dota 2" } else { "" });
             self.posts.borrow_mut().push(name.into());
             Ok(format!("id {name}"))
         }
@@ -507,39 +520,39 @@ mod tests {
     fn channel_follows_the_folder() {
         let dir = std::env::temp_dir().join(format!("lunashot-discord-{}", std::process::id()));
         let (folder, file) = (dir.join("На сайт"), dir.join("discord.json"));
-        let mut texts = HashMap::new();
+        let (mut texts, apps) = (HashMap::new(), HashMap::from([(first(), "Dota 2".to_string())]));
         let (fake, mut state) = (Fake::default(), State { webhook: "w".into(), ..State::default() });
-        sync(&folder, &texts, &file, &mut state, &fake).unwrap(); // папки ещё нет
+        sync(&folder, &texts, &apps, &file, &mut state, &fake).unwrap(); // папки ещё нет
         fs::create_dir_all(&folder).unwrap();
-        let name = |i: usize| format!("2026-12-25_01-00-{i:02}.png");
+        let name = |i: usize| format!("2026-12-25_01-{:02}-{:02}.png", i / 60, i % 60);
         for i in 0..KEEP + 2 {
             fs::write(folder.join(name(i)), "png").unwrap();
         }
         fs::write(folder.join("недописанный.tmp"), "").unwrap();
 
         fake.down.set(true);
-        assert!(sync(&folder, &texts, &file, &mut state, &fake).is_err());
+        assert!(sync(&folder, &texts, &apps, &file, &mut state, &fake).is_err());
         assert!(state.sent.is_empty());
         fake.down.set(false);
-        sync(&folder, &texts, &file, &mut state, &fake).unwrap();
+        sync(&folder, &texts, &apps, &file, &mut state, &fake).unwrap();
         assert_eq!(*fake.posts.borrow(), (2..KEEP + 2).map(name).collect::<Vec<_>>(), "только последние, по порядку");
 
         // После перезапуска ничего не уходит второй раз, а удалённый файл исчезает и из канала.
         let mut state = State::load(&file).unwrap();
-        fs::write(folder.join(name(50)), "png").unwrap();
+        fs::write(folder.join(name(KEEP + 9)), "png").unwrap();
         fs::remove_file(folder.join(name(5))).unwrap();
-        sync(&folder, &texts, &file, &mut state, &fake).unwrap();
+        sync(&folder, &texts, &apps, &file, &mut state, &fake).unwrap();
         assert_eq!(*fake.deletes.borrow(), [format!("id {}", name(5))]);
         assert_eq!(fake.posts.borrow().len(), KEEP + 1);
-        assert_eq!(fake.posts.borrow().last(), Some(&name(50)));
+        assert_eq!(fake.posts.borrow().last(), Some(&name(KEEP + 9)));
         assert_eq!(State::load(&file).unwrap(), state);
 
         // Подпись меняется в том же сообщении и только когда она другая.
         for text in ["Улика", "Улика", ""] {
-            texts.insert(name(50), text.to_string());
-            sync(&folder, &texts, &file, &mut state, &fake).unwrap();
+            texts.insert(name(KEEP + 9), text.to_string());
+            sync(&folder, &texts, &apps, &file, &mut state, &fake).unwrap();
         }
-        let id = format!("id {}", name(50));
+        let id = format!("id {}", name(KEEP + 9));
         assert_eq!(*fake.edits.borrow(), [(id.clone(), "Улика".into()), (id, String::new())]);
         assert_eq!(fake.posts.borrow().len(), KEEP + 1);
         assert_eq!(State::load(&file).unwrap(), state);
