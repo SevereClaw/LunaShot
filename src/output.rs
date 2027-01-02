@@ -1,4 +1,5 @@
 //! Сохранение в PNG по папкам и копирование в буфер обмена.
+use crate::discord;
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
 use std::{
     borrow::Cow,
@@ -42,9 +43,9 @@ pub fn site_folder() -> PathBuf {
     default_folder().join(SITE)
 }
 
-/// Отправлять на сайт есть кому: на компьютере стоит CyberSite.
+/// Отправлять на сайт есть кому: на компьютере стоит CyberSite или подключён Discord.
 pub fn site_linked() -> bool {
-    dirs::config_dir().is_some_and(|d| d.join("CyberSite").is_dir())
+    dirs::config_dir().is_some_and(|d| d.join("CyberSite").is_dir()) || discord::connected()
 }
 
 /// Самый новый снимок.
@@ -147,6 +148,11 @@ fn shelf(at: DateTime<Local>, app: &str) -> PathBuf {
 fn copy_image(rgba: &[u8], w: u32, h: u32) -> Result<(), String> {
     let image = arboard::ImageData { width: w as usize, height: h as usize, bytes: Cow::Borrowed(rgba) };
     arboard::Clipboard::new().and_then(|mut c| c.set_image(image)).map_err(|e| e.to_string())
+}
+
+/// Текст из буфера обмена; нет его — пустая строка.
+pub fn clipboard_text() -> String {
+    arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
 }
 
 /// Один снимок копируется картинкой, несколько — файлами: картинка в буфере бывает только одна.
