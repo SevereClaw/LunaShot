@@ -12,6 +12,7 @@ mod hook;
 mod launcher;
 mod log;
 mod marks;
+mod menu;
 mod output;
 mod preview;
 mod scene;
@@ -45,12 +46,10 @@ use std::{
     ffi::CString,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use windows_sys::Win32::{
@@ -89,6 +88,8 @@ enum Event {
     /// Снимок через столько секунд.
     Countdown(u64),
     OpenLauncher,
+    /// Меню значка в трее.
+    OpenMenu,
     OpenFolder,
     OpenLog,
     OpenSiteFolder,
@@ -369,66 +370,20 @@ impl App {
             let _ = autostart::set(true, &self.exe); // программу могли перенести в другую папку
         }
 
-        let shoot = MenuItem::new("Сделать снимок", true, None);
-        let launcher = MenuItem::new("Открыть лаунчер", true, None);
-        let folder = MenuItem::new("Открыть папку со снимками", true, None);
-        let quit = MenuItem::new("Выход", true, None);
-        let share = MenuItem::new("Последний снимок — на сайт", true, None);
-        let site = MenuItem::new("Снимки на сайте", true, None);
-        let soon = MenuItem::new("Снимок через 3 секунды", true, None);
-        let later = MenuItem::new("Снимок через 5 секунд", true, None);
-        let errors = MenuItem::new("Журнал ошибок", true, None);
-        let menu = Menu::with_items(&[&shoot, &soon, &later, &launcher, &folder]).map_err(|e| e.to_string())?;
-        if output::site_linked() {
-            menu.append_items(&[&PredefinedMenuItem::separator(), &share, &site]).map_err(|e| e.to_string())?;
-        }
-        menu.append_items(&[&PredefinedMenuItem::separator(), &errors, &quit]).map_err(|e| e.to_string())?;
-        let (shoot, launcher, folder, quit) =
-            (shoot.into_id(), launcher.into_id(), folder.into_id(), quit.into_id());
-        let (share, site) = (share.into_id(), site.into_id());
-        let (soon, later, errors) = (soon.into_id(), later.into_id(), errors.into_id());
-        let p = self.proxy.clone();
-        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-            let event = if e.id == shoot {
-                Event::Shoot
-            } else if e.id == soon {
-                Event::Countdown(3)
-            } else if e.id == later {
-                Event::Countdown(5)
-            } else if e.id == launcher {
-                Event::OpenLauncher
-            } else if e.id == folder {
-                Event::OpenFolder
-            } else if e.id == errors {
-                Event::OpenLog
-            } else if e.id == share {
-                Event::ShareLatest
-            } else if e.id == site {
-                Event::OpenSiteFolder
-            } else if e.id == quit {
-                Event::Quit
-            } else {
-                return;
-            };
-            let _ = p.send_event(event);
-        })));
         let p = self.proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: TrayButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = e
-            {
-                let _ = p.send_event(Event::Shoot);
+            if let TrayIconEvent::Click { button, button_state: MouseButtonState::Up, .. } = e {
+                let _ = match button {
+                    TrayButton::Left => p.send_event(Event::Shoot),
+                    TrayButton::Right => p.send_event(Event::OpenMenu),
+                    _ => Ok(()),
+                };
             }
         }));
         let icon = tray_icon::Icon::from_rgba(include_bytes!("../assets/tray.rgba").to_vec(), 32, 32)
             .map_err(|e| e.to_string())?;
         self.tray = Some(
             TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_menu_on_left_click(false)
                 .with_icon(icon)
                 .build()
                 .map_err(|e| e.to_string())?,
@@ -456,6 +411,28 @@ impl App {
             self.open_panel(el)?;
         }
         Ok(())
+    }
+
+    fn open_menu(&self) {
+        let mut items = vec![
+            ("Сделать снимок", Some(Event::Shoot)),
+            ("Снимок через 3 секунды", Some(Event::Countdown(3))),
+            ("Снимок через 5 секунд", Some(Event::Countdown(5))),
+            ("Открыть лаунчер", Some(Event::OpenLauncher)),
+            ("Открыть папку со снимками", Some(Event::OpenFolder)),
+            ("", None),
+        ];
+        if output::site_linked() {
+            items.push(("Последний снимок — на сайт", Some(Event::ShareLatest)));
+            items.push(("Снимки на сайте", Some(Event::OpenSiteFolder)));
+            items.push(("", None));
+        }
+        items.push(("Журнал ошибок", Some(Event::OpenLog)));
+        items.push(("Выход", Some(Event::Quit)));
+        let p = self.proxy.clone();
+        menu::open(items, self.settings.style.look(), move |event| {
+            let _ = p.send_event(event);
+        });
     }
 
     /// Занимает клавишу из настроек, а если она занята — запасную.
@@ -1314,6 +1291,7 @@ impl ApplicationHandler<Event> for App {
                     error(&format!("Лаунчер не открылся: {e}"));
                 }
             }
+            Event::OpenMenu => self.open_menu(),
             Event::Tick => {
                 if self.settings.auto_update {
                     self.update_asked = false;

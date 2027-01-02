@@ -126,6 +126,7 @@
 - `src/screen.frag`, `src/common.glsl` — вода, луна, шторка.
 - `src/launcher.rs`, `src/gallery.rs`, `src/settings.rs` — окно лаунчера, страница снимков, настройки.
 - `src/marks.rs` — пометки: вид, цвета, размеры, размытие. `src/editor.rs` — рисование, правка и отмена, `src/toolbar.rs` — панель.
+- `src/menu.rs` — меню значка в трее.
 - `src/hook.rs` — одиночная клавиша снимка во всех программах.
 - `src/autostart.rs` — запуск вместе с Windows.
 - `src/update.rs` — автообновление.
