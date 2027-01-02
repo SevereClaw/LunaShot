@@ -3,6 +3,7 @@
 
 mod apps;
 mod autostart;
+mod captions;
 mod capture;
 mod cursor;
 mod discord;
@@ -695,6 +696,18 @@ impl App {
                 None
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => match event.physical_key {
+                PhysicalKey::Code(code) if ui.is_typing() && event.state == ElementState::Pressed => match code {
+                    KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape if event.repeat => None,
+                    KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::Backspace => ui.key(code, true, s),
+                    KeyCode::KeyV if ui.control() => {
+                        ui.type_text(&output::clipboard_text());
+                        None
+                    }
+                    _ => {
+                        ui.type_text(event.text.as_deref().unwrap_or_default());
+                        None
+                    }
+                },
                 PhysicalKey::Code(code) if !event.repeat || code_repeats(code) => {
                     ui.key(code, event.state == ElementState::Pressed, s)
                 }
@@ -759,6 +772,7 @@ impl App {
                 if let Some(panel) = &mut self.panel {
                     panel.ui.gallery = Some(Gallery::new(shots, shared, output::site_linked()));
                 }
+                self.refresh_gallery(); // подписи
             }
             Some(Action::Gallery(choice)) => self.gallery_choice(choice),
             Some(Action::PasteWebhook) => {
@@ -829,13 +843,22 @@ impl App {
                     n => note + &format!(". На сайте остались: {n}"),
                 }
             }
+            Choice::Label(file, text) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                match log::check("Подпись не сохранилась", captions::set(&site, &name, text)) {
+                    Ok(()) if text.is_empty() => "Без подписи".into(),
+                    Ok(()) if site.join(&*name).exists() => "Подпись сохранена и скоро появится на сайте".into(),
+                    Ok(()) => "Подпись сохранена. Она уйдёт на сайт вместе со снимком".into(),
+                    Err(e) => format!("Подпись не сохранилась: {e}"),
+                }
+            }
             Choice::Unshare(list) => each(list, &|p| output::unshare(p, &site), "Убрано с сайта"),
         };
         discord::look();
         self.refresh_gallery();
         if let Some(panel) = &mut self.panel {
             panel.ui.note = Some(note);
-            if let (Some(gallery), false) = (&mut panel.ui.gallery, matches!(choice, Choice::Copy(_))) {
+            if let (Some(gallery), false) = (&mut panel.ui.gallery, matches!(choice, Choice::Copy(_) | Choice::Label(..))) {
                 gallery.unpick();
             }
         }
@@ -844,7 +867,9 @@ impl App {
     /// Перечитывает папку, если открыта страница снимков.
     fn refresh_gallery(&mut self) {
         if let Some(gallery) = self.panel.as_mut().and_then(|p| p.ui.gallery.as_mut()) {
-            gallery.refresh(output::shots(&self.settings.folder()), output::shared(&output::site_folder()));
+            let site = output::site_folder();
+            gallery.refresh(output::shots(&self.settings.folder()), output::shared(&site));
+            gallery.captions = captions::load(&site).unwrap_or_default();
         }
     }
 

@@ -1,5 +1,6 @@
 //! Страница лаунчера со сделанными снимками: посмотреть, открыть, отправить на сайт.
 use crate::{
+    captions,
     gfx::{fade, Face, Fill, Gfx, Xf},
     launcher::fit,
     scene::{AZURE, CYAN, INK, NAVY, WHITE},
@@ -23,7 +24,11 @@ enum Target {
     Back,
     Open,
     Trash,
+    Label,
     Site,
+    /// Кнопки, пока пишут подпись.
+    Save,
+    Cancel,
 }
 use Target::*;
 
@@ -36,6 +41,8 @@ pub enum Choice {
     Unshare(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
+    /// Подписать снимок; пустой текст убирает подпись.
+    Label(PathBuf, String),
     /// Отправлять некому: нет ни CyberSite, ни Discord.
     NoSite,
 }
@@ -50,6 +57,10 @@ pub struct Gallery {
     shots: Vec<PathBuf>, // от новых к старым
     on_site: HashSet<String>,
     linked: bool,
+    /// Имя файла → подпись для сайта.
+    pub captions: HashMap<String, String>,
+    /// Какой снимок подписывают и что уже набрано.
+    typing: Option<(PathBuf, String)>,
     picked: HashSet<PathBuf>,
     top: usize, // верхний видимый ряд
     focus: Target,
@@ -84,6 +95,8 @@ impl Gallery {
             shots,
             on_site,
             linked,
+            captions: HashMap::new(),
+            typing: None,
             picked: HashSet::new(),
             top: 0,
             focus: Shot(0),
@@ -102,6 +115,7 @@ impl Gallery {
     pub fn refresh(&mut self, shots: Vec<PathBuf>, on_site: HashSet<String>) {
         let alive: HashSet<&PathBuf> = shots.iter().collect();
         self.picked.retain(|p| alive.contains(p));
+        self.typing = self.typing.take().filter(|(p, _)| alive.contains(p));
         self.shots = shots;
         self.on_site = on_site;
         self.pressed = None;
@@ -135,16 +149,23 @@ impl Gallery {
                 let (x, y) = ((i % COLUMNS) as f32, (i / COLUMNS) as f32);
                 [38.0 + x * (PICTURE[0] + 11.0), 122.0 + y * 163.0, PICTURE[0], PICTURE[1] + 24.0]
             }
-            Back => [38.0, 622.0, 160.0, 42.0],
-            Open => [214.0, 622.0, 200.0, 42.0],
-            Trash => [430.0, 622.0, 194.0, 42.0],
-            Site => [640.0, 622.0, 439.0, 42.0],
+            Back => [38.0, 622.0, 120.0, 42.0],
+            Open => [170.0, 622.0, 200.0, 42.0],
+            Trash => [382.0, 622.0, 150.0, 42.0],
+            Label => [544.0, 622.0, 176.0, 42.0],
+            Site => [732.0, 622.0, 347.0, 42.0],
+            Save => [764.0, 622.0, 176.0, 42.0],
+            Cancel => [952.0, 622.0, 127.0, 42.0],
         }
     }
 
     fn under_mouse(&self) -> Option<Target> {
         let [mx, my] = self.mouse;
-        self.visible().map(Shot).chain([Back, Open, Trash, Site]).find(|t| {
+        let all: Vec<Target> = match self.typing {
+            Some(_) => vec![Save, Cancel],
+            None => self.visible().map(Shot).chain([Back, Open, Trash, Label, Site]).collect(),
+        };
+        all.into_iter().find(|t| {
             let [x, y, w, h] = self.area(*t);
             mx >= x && mx < x + w && my >= y && my < y + h
         })
@@ -228,6 +249,20 @@ impl Gallery {
                 })
             }
             Trash => self.subject().map(Choice::Trash),
+            Label => {
+                self.start_typing();
+                None
+            }
+            Save => {
+                let (path, text) = self.typing.take()?;
+                self.focus = self.shots.iter().position(|p| *p == path).map_or(Back, Shot);
+                Some(Choice::Label(path, captions::clean(&text)))
+            }
+            Cancel => {
+                let (path, _) = self.typing.take()?;
+                self.focus = self.shots.iter().position(|p| *p == path).map_or(Back, Shot);
+                None
+            }
             Site if !self.linked => Some(Choice::NoSite),
             Site => match self.chosen() {
                 (list, _) if list.is_empty() => None,
@@ -241,12 +276,48 @@ impl Gallery {
         }
     }
 
+    /// Подпись бывает у одного снимка: выбранного или того, что под рамкой.
+    fn start_typing(&mut self) {
+        if let Some([one]) = self.subject().as_deref() {
+            let text = self.captions.get(&name(one)).cloned().unwrap_or_default();
+            self.typing = Some((one.clone(), text));
+            self.focus = Save;
+        }
+    }
+
+    pub fn is_typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        if let Some((_, text)) = &mut self.typing {
+            let room = captions::LONGEST.saturating_sub(text.chars().count());
+            let s = s.replace(['\r', '\n', '\t'], " ");
+            text.extend(s.chars().filter(|c| !c.is_control()).take(room));
+        }
+    }
+
     pub fn key(&mut self, code: KeyCode, ctrl: bool) -> Option<Choice> {
+        if let Some((_, text)) = &mut self.typing {
+            return match code {
+                KeyCode::Enter | KeyCode::NumpadEnter => self.activate(Save),
+                KeyCode::Escape => self.activate(Cancel),
+                KeyCode::Backspace => {
+                    text.pop();
+                    None
+                }
+                _ => None,
+            };
+        }
         let count = self.shots.len();
         let step = |by: isize, i: usize| i.saturating_add_signed(by).min(count.saturating_sub(1));
         let next = match (code, self.focus) {
             (KeyCode::Escape | KeyCode::Backspace, _) => return Some(Choice::Back),
             (KeyCode::Delete, _) => return self.subject().map(Choice::Trash),
+            (KeyCode::F2, _) => {
+                self.start_typing();
+                return None;
+            }
             (KeyCode::KeyC, _) if ctrl => return self.subject().map(Choice::Copy),
             (KeyCode::PageDown, _) => {
                 self.scroll_to(self.top + ROWS);
@@ -259,11 +330,13 @@ impl Gallery {
             (KeyCode::Tab, Shot(_)) => Back,
             (KeyCode::Tab | KeyCode::ArrowRight, Back) => Open,
             (KeyCode::Tab | KeyCode::ArrowRight, Open) => Trash,
-            (KeyCode::Tab | KeyCode::ArrowRight, Trash) => Site,
-            (KeyCode::ArrowLeft, Site) => Trash,
+            (KeyCode::Tab | KeyCode::ArrowRight, Trash) => Label,
+            (KeyCode::Tab | KeyCode::ArrowRight, Label) => Site,
+            (KeyCode::ArrowLeft, Site) => Label,
+            (KeyCode::ArrowLeft, Label) => Trash,
             (KeyCode::ArrowLeft, Trash) => Open,
             (KeyCode::ArrowLeft, Open) => Back,
-            (KeyCode::Tab, Site) | (KeyCode::ArrowUp, Back | Open | Trash | Site) => Shot(self.top * COLUMNS),
+            (KeyCode::Tab, Site) | (KeyCode::ArrowUp, Back | Open | Trash | Label | Site) => Shot(self.top * COLUMNS),
             (KeyCode::ArrowLeft, Shot(i)) => Shot(step(-1, i)),
             (KeyCode::ArrowRight, Shot(i)) => Shot(step(1, i)),
             (KeyCode::ArrowUp, Shot(i)) if i >= COLUMNS => Shot(i - COLUMNS),
@@ -334,7 +407,7 @@ impl Gallery {
             (n, k) => format!("Всего: {n}   /   выбрано: {k}"),
         };
         g.text(id, 346.0, 56.0, Face::Semi, 28.0, &count, CYAN);
-        let hint = note.unwrap_or("Щелчок — выбрать   /   два щелчка — открыть   /   Ctrl+C — копировать");
+        let hint = note.unwrap_or("Щелчок — выбрать   /   два — открыть   /   Ctrl+C — копия   /   F2 — подпись");
         g.text(id, 340.0, 88.0, Face::Semi, 24.0, &fit(g, hint, 24.0, size[0] - 380.0), WHITE);
 
         if self.shots.is_empty() {
@@ -353,17 +426,49 @@ impl Gallery {
             g.rect(1094.0, at, 1099.0, at + part, CYAN);
         }
 
+        if let Some((_, text)) = &self.typing {
+            self.draw_field(g, text);
+            self.draw_button(g, Save, "СОХРАНИТЬ", true);
+            self.draw_button(g, Cancel, "ОТМЕНА", true);
+            return;
+        }
         self.draw_button(g, Back, "НАЗАД", true);
         self.draw_button(g, Open, if self.picked.len() == 1 { "ОТКРЫТЬ" } else { "ОТКРЫТЬ ПАПКУ" }, true);
         self.draw_button(g, Trash, "УДАЛИТЬ", !self.picked.is_empty());
+        self.draw_button(g, Label, "ПОДПИСАТЬ", self.picked.len() == 1);
         let (list, remove) = self.chosen();
         let text = match list.len() {
-            _ if !self.linked => "НАСТРОИТЬ ОТПРАВКУ НА САЙТ".to_string(),
-            0 => "ВЫБЕРИ СНИМКИ ДЛЯ САЙТА".to_string(),
+            _ if !self.linked => "НАСТРОИТЬ ОТПРАВКУ".to_string(),
+            0 => "ВЫБЕРИ ДЛЯ САЙТА".to_string(),
             n if remove => format!("УБРАТЬ С САЙТА: {n}"),
             n => format!("ОТПРАВИТЬ НА САЙТ: {n}"),
         };
         self.draw_button(g, Site, &text, !list.is_empty() || !self.linked);
+    }
+
+    /// Поле подписи: длинный текст показан концом, где сейчас печатают.
+    fn draw_field(&self, g: &mut Gfx, text: &str) {
+        let id = Xf::new(0.0, 0.0, 0.0, 1.0);
+        let (x, y, w, h) = (38.0, 622.0, 714.0, 42.0);
+        g.slab(id, x + 6.0, y + 6.0, w - 11.0, h, 11.0, AZURE);
+        g.slab(id, x, y, w - 11.0, h, 11.0, WHITE);
+        let count = format!("{}/{}", text.chars().count(), captions::LONGEST);
+        let cw = g.text_width(Face::Semi, 20.0, &count);
+        g.text(id, x + w - 24.0 - cw, y + 28.0, Face::Semi, 20.0, &count, fade(NAVY, 0.55));
+        let (px, base, left) = (26.0, y + 30.0, x + 22.0);
+        if text.is_empty() {
+            g.text(id, left + 8.0, base, Face::Semi, px, "Подпись к снимку. Enter — сохранить, Esc — отмена", fade(NAVY, 0.5));
+        }
+        let room = w - cw - 70.0;
+        let mut shown = text;
+        while g.text_width(Face::Semi, px, shown) > room {
+            shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
+        }
+        g.text(id, left, base, Face::Semi, px, shown, NAVY);
+        if (self.now * 2.0) as i32 % 2 == 0 {
+            let at = left + g.text_width(Face::Semi, px, shown) + 2.0;
+            g.rect(at, y + 9.0, at + 2.5, y + h - 9.0, NAVY);
+        }
     }
 
     fn draw_button(&self, g: &mut Gfx, t: Target, text: &str, enabled: bool) {
@@ -391,7 +496,8 @@ impl Gallery {
         let path = &self.shots[i];
         let picked = self.picked.contains(path);
         let edge = if picked { 5.0 } else { 3.0 };
-        if picked || self.focus == Shot(i) {
+        let labelled = self.typing.as_ref().is_some_and(|(p, _)| p == path);
+        if picked || labelled || self.focus == Shot(i) {
             g.rect(x - edge, y - edge, x + w + edge, y + h + edge, if picked { AZURE } else { WHITE });
         }
         g.rect(x, y, x + w, y + h, [0.0, 0.03, 0.12, 1.0]);
@@ -406,6 +512,11 @@ impl Gallery {
             let text = if self.broken.contains(path) { "не открывается" } else { "..." };
             let tw = g.text_width(Face::Semi, 24.0, text);
             g.text(id, x + (w - tw) * 0.5, y + h * 0.5 + 8.0, Face::Semi, 24.0, text, fade(WHITE, 0.6));
+        }
+        if let Some(text) = self.captions.get(&name(path)) {
+            g.rect(x, y, x + w, y + 28.0, fade(INK, 0.82));
+            let room = w - if picked { 58.0 } else { 20.0 };
+            g.text(id, x + 10.0, y + 20.5, Face::Semi, 21.0, &fit(g, text, 21.0, room), WHITE);
         }
         if picked {
             g.slab(id, x + w - 40.0, y, 36.0, 30.0, 4.0, AZURE);
@@ -519,6 +630,31 @@ mod tests {
         let mut g = gallery(40);
         let first: Vec<_> = std::iter::from_fn(|| g.wanted()).collect();
         assert_eq!(first, [shot(0), shot(1), shot(2)]);
+    }
+
+    #[test]
+    fn one_shot_gets_a_caption() {
+        let mut g = gallery(5);
+        g.captions.insert(name(&shot(2)), "Улика".into());
+        assert_eq!(click(&mut g, Label), None);
+        assert!(!g.is_typing(), "ничего не выбрано");
+        click(&mut g, Shot(2));
+        click(&mut g, Label);
+        g.key(KeyCode::Backspace, false);
+        g.type_text("и\r\n ");
+        g.key(KeyCode::Delete, false); // клавиши галереи молчат
+        assert_eq!(g.key(KeyCode::Enter, false), Some(Choice::Label(shot(2), "Улики".into())));
+        assert!(!g.is_typing());
+
+        g.key(KeyCode::F2, false);
+        g.type_text(&"я".repeat(500));
+        assert_eq!(g.typing.as_ref().unwrap().1.chars().count(), captions::LONGEST);
+        click(&mut g, Shot(0)); // под полем снимки не выбираются
+        assert_eq!(g.key(KeyCode::Escape, false), None);
+        assert!(!g.is_typing() && g.picked.len() == 1);
+        click(&mut g, Shot(1));
+        g.key(KeyCode::F2, false);
+        assert!(!g.is_typing(), "двум снимкам сразу подпись не дать");
     }
 
     #[test]

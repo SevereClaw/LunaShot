@@ -312,6 +312,17 @@ impl Launcher {
         }
     }
 
+    /// Пишут подпись к снимку: клавиши — её.
+    pub fn is_typing(&self) -> bool {
+        self.gallery.as_ref().is_some_and(Gallery::is_typing)
+    }
+
+    pub fn type_text(&mut self, s: &str) {
+        if let Some(gallery) = &mut self.gallery {
+            gallery.type_text(s);
+        }
+    }
+
     /// Показывает страницу с гайдом и полем для ссылки Discord.
     pub fn open_site(&mut self) {
         self.gallery = None;
@@ -423,6 +434,10 @@ impl Launcher {
         self.pressed = None;
         self.pressed_caption = None;
         std::mem::take(&mut self.dragging).then_some(Action::Save)
+    }
+
+    pub fn control(&self) -> bool {
+        self.mods.contains(Modifiers::CONTROL)
     }
 
     pub fn set_modifiers(&mut self, mods: Modifiers) {
