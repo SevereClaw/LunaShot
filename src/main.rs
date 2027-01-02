@@ -19,6 +19,7 @@ mod output;
 mod preview;
 mod scene;
 mod settings;
+mod site;
 mod sound;
 mod toolbar;
 mod update;
@@ -97,10 +98,10 @@ enum Event {
     OpenSiteFolder,
     /// Отправить на сайт последний снимок.
     ShareLatest,
-    /// Подключить вебхук Discord из буфера обмена.
-    ConnectDiscord,
-    /// Вебхук проверен: его имя или что не так.
-    Discord(Result<String, String>),
+    /// Открыть в лаунчере страницу «Снимки на сайт».
+    OpenSitePage,
+    /// Изменилось состояние отправки через Discord.
+    Discord,
     Quit,
     /// Пора проверить обновления.
     Tick,
@@ -401,8 +402,8 @@ impl App {
         self.register_hotkey();
 
         let p = self.proxy.clone();
-        discord::start(move |r| {
-            let _ = p.send_event(Event::Discord(r));
+        discord::start(move || {
+            let _ = p.send_event(Event::Discord);
         });
         let p = self.proxy.clone();
         thread::spawn(move || {
@@ -453,9 +454,9 @@ impl App {
         if output::site_linked() {
             items.push(("Последний снимок — на сайт", Some(Event::ShareLatest)));
             items.push(("Снимки на сайте", Some(Event::OpenSiteFolder)));
-            items.push(("Подключить Discord (ссылка из буфера)", Some(Event::ConnectDiscord)));
-            items.push(("", None));
         }
+        items.push(("Настроить снимки на сайт", Some(Event::OpenSitePage)));
+        items.push(("", None));
         items.push(("Журнал ошибок", Some(Event::OpenLog)));
         items.push(("Выход", Some(Event::Quit)));
         let p = self.proxy.clone();
@@ -655,7 +656,7 @@ impl App {
         Gl::target(&gl.context, &panel.surface);
         let window = [size.width as i32, size.height as i32];
         panel.ui.maximized = panel.window.is_maximized();
-        panel.ui.frame(&mut gl.gfx, dt, window, &self.settings, self.active, &self.update);
+        panel.ui.frame(&mut gl.gfx, dt, window, &self.settings, self.active, &self.update, &discord::status());
         let _ = panel.surface.swap_buffers(&gl.context);
         // Без фокуса картинка замирает и не занимает видеокарту.
         if panel.focused {
@@ -760,6 +761,18 @@ impl App {
                 }
             }
             Some(Action::Gallery(choice)) => self.gallery_choice(choice),
+            Some(Action::PasteWebhook) => {
+                let text = output::clipboard_text();
+                match discord::webhook(&text) {
+                    Some(webhook) => discord::connect(webhook),
+                    None => self.note(discord::wrong(&text).into()),
+                }
+            }
+            Some(Action::Disconnect) => {
+                if discord::connected() {
+                    discord::disconnect();
+                }
+            }
             Some(a @ (Action::Minimize | Action::Maximize | Action::Drag)) => {
                 let Some(window) = self.panel.as_ref().map(|p| &p.window) else { return };
                 match a {
@@ -792,10 +805,9 @@ impl App {
             }
         };
         let note = match &choice {
-            Choice::Back => return,
+            Choice::Back | Choice::NoSite => return, // это лаунчер делает сам
             Choice::Open(file) => return open_in_explorer(file),
             Choice::Folder => return open_folder(&self.settings.folder()),
-            Choice::NoSite => "Чтобы отправлять снимки на сайт, установи CyberSite".into(),
             Choice::Share(list) => each(list, &|p| output::share(p, &site).map(|_| ()), "Отправлено на сайт"),
             Choice::Copy(list) => match (log::check("Снимки не скопировались", output::copy_shots(list)), list.len()) {
                 (Ok(()), 1) => "Снимок в буфере обмена".into(),
@@ -823,7 +835,7 @@ impl App {
         self.refresh_gallery();
         if let Some(panel) = &mut self.panel {
             panel.ui.note = Some(note);
-            if let (Some(gallery), false) = (&mut panel.ui.gallery, matches!(choice, Choice::NoSite | Choice::Copy(_))) {
+            if let (Some(gallery), false) = (&mut panel.ui.gallery, matches!(choice, Choice::Copy(_))) {
                 gallery.unpick();
             }
         }
@@ -1398,23 +1410,20 @@ impl ApplicationHandler<Event> for App {
                     Err(e) => error(&format!("Снимок на сайт не отправлен: {e}")),
                 }
             }
-            Event::ConnectDiscord => match discord::webhook(&output::clipboard_text()) {
-                Some(webhook) => discord::connect(webhook),
-                None => message(
-                    "Если CyberSite работает на другом компьютере, снимки для сайта можно передавать через Discord.\n\n\
-                     1. Создайте закрытый канал, а в его настройках — вебхук (Интеграции).\n\
-                     2. Нажмите «Копировать URL вебхука».\n\
-                     3. Выберите этот пункт меню ещё раз.\n\
-                     4. В настройках CyberSite укажите этот канал.\n\n\
-                     Никому не показывайте ссылку: по ней в канал может писать кто угодно.",
-                    MB_ICONINFORMATION,
-                ),
-            },
-            Event::Discord(Ok(name)) => message(
-                &format!("Discord подключён, вебхук «{name}». Снимки из папки «На сайт» уйдут в его канал."),
-                MB_ICONINFORMATION,
-            ),
-            Event::Discord(Err(e)) => error(&format!("Discord не подключён: {e}")),
+            Event::OpenSitePage => {
+                if let Err(e) = self.open_panel(el) {
+                    error(&format!("Лаунчер не открылся: {e}"));
+                }
+                if let Some(panel) = &mut self.panel {
+                    panel.ui.open_site();
+                    panel.window.request_redraw();
+                }
+            }
+            Event::Discord => {
+                if let Some(panel) = &self.panel {
+                    panel.window.request_redraw();
+                }
+            }
             Event::Folder(picked) => self.set_folder(picked),
             Event::Done(outcome) => {
                 if matches!(outcome.site, Some(Ok(()))) {

@@ -36,7 +36,7 @@ pub enum Choice {
     Unshare(Vec<PathBuf>),
     Copy(Vec<PathBuf>),
     Trash(Vec<PathBuf>),
-    /// Отправлять некому: CyberSite не установлен.
+    /// Отправлять некому: нет ни CyberSite, ни Discord.
     NoSite,
 }
 
@@ -358,11 +358,12 @@ impl Gallery {
         self.draw_button(g, Trash, "УДАЛИТЬ", !self.picked.is_empty());
         let (list, remove) = self.chosen();
         let text = match list.len() {
+            _ if !self.linked => "НАСТРОИТЬ ОТПРАВКУ НА САЙТ".to_string(),
             0 => "ВЫБЕРИ СНИМКИ ДЛЯ САЙТА".to_string(),
             n if remove => format!("УБРАТЬ С САЙТА: {n}"),
             n => format!("ОТПРАВИТЬ НА САЙТ: {n}"),
         };
-        self.draw_button(g, Site, &text, !list.is_empty());
+        self.draw_button(g, Site, &text, !list.is_empty() || !self.linked);
     }
 
     fn draw_button(&self, g: &mut Gfx, t: Target, text: &str, enabled: bool) {

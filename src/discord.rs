@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{channel, RecvTimeoutError, Sender},
-        OnceLock,
+        Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -26,9 +26,40 @@ const REST: Duration = Duration::from_secs(300);
 enum Ask {
     Look,
     Connect(String),
+    Disconnect,
 }
 
 static ASK: OnceLock<Sender<Ask>> = OnceLock::new();
+static STATUS: Mutex<Status> = Mutex::new(Status { link: Link::Off, name: String::new(), sent: 0, problem: None });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Link {
+    #[default]
+    Off,
+    Checking,
+    On,
+}
+
+/// Что показать на странице лаунчера.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub link: Link,
+    /// Имя вебхука.
+    pub name: String,
+    /// Сколько снимков сейчас в канале.
+    pub sent: usize,
+    pub problem: Option<String>,
+}
+
+pub fn status() -> Status {
+    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn tell(status: Status) {
+    if let Ok(mut s) = STATUS.lock() {
+        *s = status;
+    }
+}
 
 fn path() -> PathBuf {
     settings::path().with_file_name("discord.json")
@@ -44,9 +75,15 @@ pub fn look() {
     send(Ask::Look);
 }
 
-/// Подключает вебхук; ответ придёт в `report`, переданный в `start`.
+/// Подключает вебхук; что вышло, покажет `status`.
 pub fn connect(webhook: String) {
+    tell(Status { link: Link::Checking, ..Status::default() });
     send(Ask::Connect(webhook));
+}
+
+/// Забывает вебхук. Отправленные снимки остаются в канале.
+pub fn disconnect() {
+    send(Ask::Disconnect);
 }
 
 fn send(ask: Ask) {
@@ -55,8 +92,8 @@ fn send(ask: Ask) {
     }
 }
 
-/// Запускает отправку в фоне. `report` получает ответ на подключение.
-pub fn start(report: impl Fn(Result<String, String>) + Send + 'static) {
+/// Запускает отправку в фоне. `report` вызывается, когда меняется `status`.
+pub fn start(report: impl Fn() + Send + 'static) {
     let (to, asks) = channel();
     if ASK.set(to).is_err() {
         return;
@@ -64,9 +101,19 @@ pub fn start(report: impl Fn(Result<String, String>) + Send + 'static) {
     thread::spawn(move || {
         let (file, folder) = (path(), output::site_folder());
         let (mut wait, mut last) = (Duration::ZERO, String::new());
+        let mut refused = None; // почему не подключился последний вебхук
         loop {
+            publish(&file, refused.clone().or(Some(last.clone()).filter(|e| !e.is_empty())));
+            report();
             match asks.recv_timeout(wait) {
-                Ok(Ask::Connect(webhook)) => report(attach(&file, &webhook)),
+                Ok(Ask::Connect(webhook)) => {
+                    refused = attach(&file, &webhook).err();
+                    if refused.is_none() {
+                        publish(&file, None); // первые снимки могут уходить долго
+                        report();
+                    }
+                }
+                Ok(Ask::Disconnect) => refused = detach(&file).err(),
                 Ok(Ask::Look) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -88,16 +135,35 @@ pub fn start(report: impl Fn(Result<String, String>) + Send + 'static) {
     });
 }
 
-/// Проверяет вебхук и запоминает его. Возвращает имя вебхука.
-fn attach(file: &Path, webhook: &str) -> Result<String, String> {
+/// Обновляет `status` по тому, что записано в файле.
+fn publish(file: &Path, problem: Option<String>) {
+    let (state, problem) = match State::load(file) {
+        Ok(s) => (s, problem),
+        Err(e) => (State::default(), Some(e)),
+    };
+    let on = !state.webhook.is_empty();
+    tell(Status {
+        link: if on { Link::On } else { Link::Off },
+        sent: if on { state.sent.len() } else { 0 },
+        name: state.name,
+        problem,
+    });
+}
+
+/// Проверяет вебхук и запоминает его вместе с именем.
+fn attach(file: &Path, webhook: &str) -> Result<(), String> {
     let hook = Hook { agent: update::agent(), url: webhook.into() };
     let name = hook.name()?;
     let mut state = State::load(file)?;
-    if state.webhook != webhook {
-        state = State { webhook: webhook.into(), sent: Map::new() }; // в новом канале снимков ещё нет
-        state.save(file)?;
-    }
-    Ok(name)
+    state.switch(webhook, name);
+    state.save(file)
+}
+
+fn detach(file: &Path) -> Result<(), String> {
+    let mut state = State::load(file)?;
+    state.webhook.clear();
+    state.name.clear();
+    state.save(file)
 }
 
 /// Адрес вебхука в едином виде; `None` — в тексте не он.
@@ -114,14 +180,45 @@ pub fn webhook(text: &str) -> Option<String> {
     good.then(|| format!("https://discord.com/api/v10/webhooks/{id}/{token}"))
 }
 
+/// Чем не подошёл текст, в котором `webhook` не нашёл ссылку.
+pub fn wrong(text: &str) -> &'static str {
+    let text = text.trim();
+    if text.is_empty() {
+        "В буфере обмена нет ссылки. В Discord нажми «Копировать URL вебхука» и попробуй ещё раз"
+    } else if text.starts_with("https://") && text.contains("/channels/") {
+        "Это ссылка на канал, она нужна в CyberSite. Сюда вставь URL вебхука, шаг 3"
+    } else if text.contains("/webhooks/") {
+        "Ссылка вебхука скопирована не целиком. Нажми «Копировать URL вебхука» ещё раз"
+    } else {
+        "В буфере обмена не ссылка вебхука. Скопируй её, как в шаге 3, и попробуй ещё раз"
+    }
+}
+
+/// Номер вебхука: ссылку без него не узнать, а секрета в нём нет.
+fn number(webhook: &str) -> &str {
+    webhook.rsplit('/').nth(1).unwrap_or_default()
+}
+
 /// Вебхук и что им отправлено: имя файла → номер сообщения.
 #[derive(Debug, Default, PartialEq)]
 struct State {
     webhook: String,
+    name: String,
+    /// Чьи сообщения в `sent`: после отключения ссылки уже нет, а повторно отправлять их незачем.
+    number: String,
     sent: Map<String, Value>,
 }
 
 impl State {
+    fn switch(&mut self, webhook: &str, name: String) {
+        if self.number != number(webhook) {
+            self.sent = Map::new(); // в новом канале снимков ещё нет
+        }
+        self.number = number(webhook).into();
+        self.webhook = webhook.into();
+        self.name = name;
+    }
+
     /// Нет файла — не подключено. Нечитаемый файл — ошибка: иначе всё ушло бы второй раз.
     fn load(file: &Path) -> Result<Self, String> {
         let text = match fs::read_to_string(file) {
@@ -131,13 +228,17 @@ impl State {
         };
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         let sent = v["sent"].as_object().cloned().unwrap_or_default();
-        Ok(State { webhook: v["webhook"].as_str().unwrap_or_default().into(), sent })
+        let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
+        let webhook = text("webhook");
+        // В файле версии 0.8 номера отдельно нет.
+        let number = v["number"].as_str().unwrap_or(number(&webhook)).into();
+        Ok(State { name: text("name"), number, webhook, sent })
     }
 
     fn save(&self, file: &Path) -> Result<(), String> {
         fs::create_dir_all(file.parent().ok_or("некуда сохранить")?).map_err(|e| e.to_string())?;
         let tmp = file.with_extension("tmp");
-        let text = json!({ "webhook": self.webhook, "sent": self.sent }).to_string();
+        let text = json!({ "webhook": self.webhook, "name": self.name, "number": self.number, "sent": self.sent }).to_string();
         fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, file)).map_err(|e| e.to_string())
     }
 }
@@ -219,7 +320,7 @@ struct Hook {
 /// Понятная причина. Адреса вебхука в ней нет: по нему в канал может писать кто угодно.
 fn reason(e: ureq::Error) -> String {
     match e {
-        ureq::Error::StatusCode(401 | 404) => "вебхук удалён или ссылка неверная, подключите Discord заново".into(),
+        ureq::Error::StatusCode(401 | 404) => "вебхук удалён или ссылка неверная, скопируй её заново".into(),
         ureq::Error::StatusCode(413) => "картинка слишком большая".into(),
         ureq::Error::StatusCode(429) => "Discord просит подождать".into(),
         ureq::Error::StatusCode(n) => format!("Discord ответил {n}"),
@@ -293,6 +394,36 @@ mod tests {
         ] {
             assert_eq!(webhook(&bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn wrong_text_is_explained() {
+        for (text, want) in [
+            (" ", "нет ссылки"),
+            ("https://discord.com/channels/1/2", "на канал"),
+            ("https://discord.com/api/webhooks/123/", "не целиком"),
+            ("привет", "не ссылка вебхука"),
+        ] {
+            assert!(wrong(text).contains(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn reconnecting_the_same_webhook_sends_nothing_twice() {
+        let dir = std::env::temp_dir().join(format!("lunashot-again-{}", std::process::id()));
+        let file = dir.join("discord.json");
+        fs::create_dir_all(&dir).unwrap();
+        let url = |n: u32| format!("https://discord.com/api/v10/webhooks/{n}/{TOKEN}");
+        // Файл от версии 0.8.
+        fs::write(&file, json!({ "webhook": url(1), "sent": { "a.png": "7" } }).to_string()).unwrap();
+        detach(&file).unwrap();
+        let mut state = State::load(&file).unwrap();
+        assert!(state.webhook.is_empty() && !fs::read_to_string(&file).unwrap().contains(TOKEN));
+        state.switch(&url(1), "Луна".into());
+        assert_eq!(state.sent.len(), 1);
+        state.switch(&url(2), "Луна".into());
+        assert!(state.sent.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

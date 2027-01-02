@@ -2,12 +2,14 @@
 //! Координаты условные (`SIZE`); окно растягивает их под свой размер.
 use crate::{
     capture::Rect,
+    discord::{self, Link},
     folder,
     gallery::{Choice, Gallery},
     gfx::{fade, Face, Gfx, Look, ScreenPass, Xf},
     preview::Demo,
     scene::{clamp01, AZURE, CYAN, INK, NAVY, RED, WHITE},
     settings::{hotkey_name, modifiers_name, Settings, Style},
+    site,
     update,
 };
 use global_hotkey::hotkey::{HotKey, Modifiers};
@@ -57,6 +59,7 @@ enum Item {
     Errors,
     Hotkey,
     Folder,
+    Site,
     AutoStart,
     AutoUpdate,
     Update,
@@ -65,10 +68,10 @@ enum Item {
 }
 use Item::*;
 
-const ITEMS: [Item; 21] = [
+const ITEMS: [Item; 22] = [
     Hue, Saturation, Speed, Water, Spokes, Volume, Animation, Flash, Band, Bubbles, Hint, Elsewhere,
     Reset, Errors,
-    Hotkey, Folder, AutoStart, AutoUpdate, Update, Shoot, Shots,
+    Hotkey, Folder, Site, AutoStart, AutoUpdate, Update, Shoot, Shots,
 ];
 
 /// Что должна сделать программа в ответ на действие в окне.
@@ -86,6 +89,9 @@ pub enum Action {
     Shoot,
     OpenGallery,
     Gallery(Choice),
+    /// Подключить вебхук Discord из буфера обмена.
+    PasteWebhook,
+    Disconnect,
     Minimize,
     Maximize,
     /// Тащить окно за верхнюю часть.
@@ -127,6 +133,8 @@ pub struct Launcher {
     capture: Option<Capture>,
     /// Открыта страница снимков.
     pub gallery: Option<Gallery>,
+    /// Открыта страница «Снимки на сайт».
+    site: Option<site::Page>,
     /// Сообщение внизу окна, до следующего действия.
     pub note: Option<String>,
 }
@@ -149,13 +157,14 @@ impl Item {
             Elsewhere => row(11.0),
             Reset => [40.0, 126.0 + 12.0 * 37.0, 258.0, 34.0],
             Errors => [304.0, 126.0 + 12.0 * 37.0, 216.0, 34.0],
-            Hotkey => [592.0, 346.0, 488.0, 46.0],
-            Folder => [592.0, 399.0, 488.0, 34.0],
-            AutoStart => [592.0, 440.0, 488.0, 34.0],
-            AutoUpdate => [592.0, 481.0, 488.0, 34.0],
-            Update => [872.0, 522.0, 208.0, 34.0],
-            Shoot => [592.0, 565.0, 316.0, 58.0],
-            Shots => [924.0, 565.0, 156.0, 58.0],
+            Hotkey => [592.0, 343.0, 488.0, 40.0],
+            Folder => [592.0, 389.0, 488.0, 32.0],
+            Site => [592.0, 426.0, 488.0, 32.0],
+            AutoStart => [592.0, 463.0, 488.0, 32.0],
+            AutoUpdate => [592.0, 500.0, 488.0, 32.0],
+            Update => [872.0, 537.0, 208.0, 32.0],
+            Shoot => [592.0, 576.0, 316.0, 48.0],
+            Shots => [924.0, 576.0, 156.0, 48.0],
         }
     }
 
@@ -203,6 +212,7 @@ impl Item {
             Errors => "ОШИБКИ",
             Hotkey => "КЛАВИША СНИМКА",
             Folder => "ПАПКА",
+            Site => "СНИМКИ НА САЙТ",
             AutoStart => "ЗАПУСК ВМЕСТЕ С ПК",
             AutoUpdate => "АВТООБНОВЛЕНИЕ",
             Update => "",
@@ -235,6 +245,7 @@ impl Launcher {
             mods: Modifiers::empty(),
             capture: None,
             gallery: None,
+            site: None,
             note: None,
         }
     }
@@ -270,13 +281,16 @@ impl Launcher {
     /// Верх окна, за который его таскают: полоса у края и место вокруг заголовка.
     fn on_bar(&self) -> bool {
         let [x, y] = self.mouse;
-        y < CAPTION[1] - self.margin[1] || (y < 104.0 && (x < 560.0 || self.gallery.is_some()))
+        y < CAPTION[1] - self.margin[1] || (y < 104.0 && (x < 560.0 || self.gallery.is_some() || self.site.is_some()))
     }
 
     pub fn move_mouse(&mut self, to: [f32; 2], s: &mut Settings) {
         self.mouse = to;
         if let Some(gallery) = &mut self.gallery {
             return gallery.move_mouse(to);
+        }
+        if let Some(page) = &mut self.site {
+            return page.move_mouse(to);
         }
         if self.dragging {
             self.drag(s);
@@ -298,12 +312,34 @@ impl Launcher {
         }
     }
 
+    /// Показывает страницу с гайдом и полем для ссылки Discord.
+    pub fn open_site(&mut self) {
+        self.gallery = None;
+        self.focus = Site;
+        self.site = Some(site::Page::new());
+    }
+
+    fn choose_site(&mut self, choice: Option<site::Choice>) -> Option<Action> {
+        match choice? {
+            site::Choice::Back => {
+                self.site = None;
+                None
+            }
+            site::Choice::Paste => Some(Action::PasteWebhook),
+            site::Choice::Disconnect => Some(Action::Disconnect),
+        }
+    }
+
     /// Со страницы снимков возвращаемся сами, остальное делает программа.
     fn choose(&mut self, choice: Option<Choice>) -> Option<Action> {
         match choice? {
             Choice::Back => {
                 self.gallery = None;
                 self.focus = Shots;
+                None
+            }
+            Choice::NoSite => {
+                self.open_site();
                 None
             }
             c => Some(Action::Gallery(c)),
@@ -326,6 +362,10 @@ impl Launcher {
         }
         if let Some(gallery) = &mut self.gallery {
             gallery.press();
+            return None;
+        }
+        if let Some(page) = &mut self.site {
+            page.press();
             return None;
         }
         if self.capture.take().is_some() {
@@ -355,6 +395,10 @@ impl Launcher {
             let choice = gallery.release();
             return self.choose(choice);
         }
+        if let Some(page) = &mut self.site {
+            let choice = page.release();
+            return self.choose_site(choice);
+        }
         if std::mem::take(&mut self.dragging) {
             return Some(Action::Save);
         }
@@ -369,6 +413,9 @@ impl Launcher {
         self.mods = Modifiers::empty();
         if let Some(gallery) = &mut self.gallery {
             gallery.blur();
+        }
+        if let Some(page) = &mut self.site {
+            page.blur();
         }
         if self.capture.take().is_some() {
             return Some(Action::StopCapture);
@@ -397,6 +444,10 @@ impl Launcher {
                 Some(Action::StartCapture)
             }
             Folder => Some(Action::PickFolder),
+            Site => {
+                self.open_site();
+                None
+            }
             Errors => Some(Action::OpenLog),
             Update => Some(Action::Update),
             Shoot => Some(Action::Shoot),
@@ -416,6 +467,10 @@ impl Launcher {
         if let Some(gallery) = &mut self.gallery {
             let choice = gallery.key(code, self.mods.contains(Modifiers::CONTROL));
             return self.choose(choice);
+        }
+        if let Some(page) = &mut self.site {
+            let choice = page.key(code, self.mods.contains(Modifiers::CONTROL));
+            return self.choose_site(choice);
         }
         let at = ITEMS.iter().position(|i| *i == self.focus).unwrap_or(0);
         let step = match code {
@@ -477,7 +532,7 @@ impl Launcher {
     /// Рисует окно размером `window` пикселей.
     pub fn frame(
         &mut self, g: &mut Gfx, dt: f32, window: [i32; 2], s: &Settings, active: Option<HotKey>,
-        state: &update::State,
+        state: &update::State, link: &discord::Status,
     ) {
         self.now += dt;
         g.begin();
@@ -491,6 +546,11 @@ impl Launcher {
 
         if let Some(gallery) = &mut self.gallery {
             gallery.draw(g, dt, SIZE, f.margin, self.note.as_deref());
+            self.draw_chrome(g);
+            return g.flush();
+        }
+        if let Some(page) = &self.site {
+            page.draw(g, SIZE, f.margin, link, self.note.as_deref());
             self.draw_chrome(g);
             return g.flush();
         }
@@ -509,7 +569,7 @@ impl Launcher {
         g.text(id, 426.0, 86.0, Face::Semi, 28.0, update::VERSION, CYAN);
 
         for item in ITEMS {
-            self.draw_item(g, item, s, active, state);
+            self.draw_item(g, item, s, active, state, link);
         }
         let hint = self.note.as_deref().unwrap_or(if self.capture.is_some() {
             "Нажми клавишу или сочетание. Esc — оставить прежнее"
@@ -595,7 +655,11 @@ impl Launcher {
         }
     }
 
-    fn draw_item(&self, g: &mut Gfx, item: Item, s: &Settings, active: Option<HotKey>, state: &update::State) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item(
+        &self, g: &mut Gfx, item: Item, s: &Settings, active: Option<HotKey>, state: &update::State,
+        link: &discord::Status,
+    ) {
         let id = Xf::new(0.0, 0.0, 0.0, 1.0);
         let [x, y, w, h] = item.area();
         let lit = self.focus == item;
@@ -660,7 +724,7 @@ impl Launcher {
                     None => (active.map_or("нет".into(), |k| hotkey_name(&k)), 1.0),
                 };
                 let text = text.to_uppercase();
-                let px = 34.0;
+                let px = 31.0;
                 let tw = g.text_width(Face::Black, px, &text);
                 g.slab(id, x + w - tw - 64.0, y + 7.0, tw + 36.0, h - 14.0, 11.0, fade(AZURE, k));
                 g.text(id, x + w - tw - 40.0, base + 2.0, Face::Black, px, &text, WHITE);
@@ -679,6 +743,16 @@ impl Launcher {
                 let path = fit_end(g, &dir.to_string_lossy(), 24.0, end - from);
                 let at = end - g.text_width(Face::Semi, 24.0, &path);
                 g.text(id, at, base - 2.0, Face::Semi, 24.0, &path, if lit { NAVY } else { CYAN });
+            }
+            Site => {
+                g.text(id, x + 24.0, base, Face::Black, 29.0, item.label(), ink);
+                let text = match (link.link, &link.problem) {
+                    (_, Some(_)) => "ОШИБКА",
+                    (Link::Off, _) => "НАСТРОИТЬ",
+                    (Link::Checking, _) => "ПРОВЕРЯЮ...",
+                    (Link::On, _) => "DISCORD ПОДКЛЮЧЁН",
+                };
+                right(g, 27.0, base, text);
             }
             Update => {
                 use update::State::*;
@@ -858,6 +932,21 @@ mod tests {
         assert_eq!(l.key(KeyCode::Escape, true, &mut s), None);
         assert!(l.gallery.is_none());
         assert_eq!(l.key(KeyCode::Escape, true, &mut s), Some(Action::Close));
+    }
+
+    #[test]
+    fn site_page_opens_from_the_row_and_from_the_gallery() {
+        let (mut l, mut s) = launcher();
+        assert_eq!(click(&mut l, &mut s, Site), None);
+        assert!(l.site.is_some());
+        l.set_modifiers(Modifiers::CONTROL);
+        assert_eq!(l.key(KeyCode::KeyV, true, &mut s), Some(Action::PasteWebhook));
+        l.set_modifiers(Modifiers::empty());
+        assert_eq!(l.key(KeyCode::Escape, true, &mut s), None);
+        assert!(l.site.is_none());
+        l.gallery = Some(Gallery::new(Vec::new(), Default::default(), false));
+        assert_eq!(l.choose(Some(Choice::NoSite)), None);
+        assert!(l.site.is_some() && l.gallery.is_none());
     }
 
     #[test]
