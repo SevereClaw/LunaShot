@@ -1410,7 +1410,8 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             // Клавиши, зажатые ещё до открытия: ими запускали снимок, а не командовали оверлеем.
-            // Иначе сочетание с «1» сразу включало бы стрелку, а Enter в лаунчере снимал весь экран.
+            // Иначе End сразу включала бы стрелку: winit принимает её здесь за «1» цифрового блока.
+            // А Enter, нажатый в лаунчере, снимал бы весь экран.
             WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             // Пока печатают подпись, все клавиши — её, вместе с повторами при удержании.
             WindowEvent::KeyboardInput { event, .. }
@@ -1444,6 +1445,8 @@ impl ApplicationHandler<Event> for App {
                     PhysicalKey::Code(KeyCode::Digit5 | KeyCode::Numpad5) => Some(marks::Tool::Move),
                     _ => None,
                 };
+                // «1» цифрового блока без NumLock — это End: пометок она не выбирает.
+                let tool = tool.filter(|_| !matches!(event.logical_key, Key::Named(_)));
                 match event.logical_key {
                     _ if tool.is_some() => tool.into_iter().for_each(|t| s.overlay.pick_tool(t)),
                     Key::Named(NamedKey::Escape) => s.dismissed |= s.overlay.dismiss(),
