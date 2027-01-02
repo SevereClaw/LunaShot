@@ -164,11 +164,14 @@ unsafe extern "system" fn on_message(window: HWND, msg: u32, wparam: WPARAM, lpa
 }
 
 unsafe fn repaint(window: HWND) {
-    let Some((pixels, [w, h])) = STATE.with_borrow(|s| {
-        s.as_ref().map(|s| (draw(&s.rows, &s.layout, &s.look, s.lit), s.layout.size))
-    }) else {
-        return;
-    };
+    let picture = STATE.with_borrow(|s| s.as_ref().map(|s| (draw(&s.rows, &s.layout, &s.look, s.lit), s.layout.size)));
+    if let Some((pixels, size)) = picture {
+        paint(window, &pixels, size);
+    }
+}
+
+/// Показывает в окне `WS_EX_LAYERED` картинку BGRA, где цвет уже умножен на прозрачность.
+pub unsafe fn paint(window: HWND, pixels: &[u8], [w, h]: [i32; 2]) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -249,7 +252,7 @@ fn font() -> &'static fontdue::Font {
     })
 }
 
-fn width(s: &str, px: f32) -> f32 {
+pub fn width(s: &str, px: f32) -> f32 {
     s.chars().map(|c| font().metrics(c, px).advance_width).sum()
 }
 
@@ -282,7 +285,7 @@ fn draw(rows: &[&str], layout: &Layout, look: &Look, lit: Option<usize>) -> Vec<
         let base = top + rh * 0.5 + TEXT * u * 0.34 - if on { u } else { 0.0 };
         c.text(left(top + rh * 0.5) + SIDE * u, base, TEXT * u, &name.to_uppercase(), if on { navy } else { white });
     }
-    c.px.iter().flat_map(|[r, g, b, a]| [*b, *g, *r, *a].map(|v| (v * 255.0).round() as u8)).collect()
+    c.bytes()
 }
 
 /// Простая картинка: ею же рисуется курсор.
@@ -328,7 +331,12 @@ impl Canvas {
         }
     }
 
-    fn text(&mut self, x: f32, base: f32, px: f32, s: &str, c: Color) {
+    /// BGRA для окна.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.px.iter().flat_map(|[r, g, b, a]| [*b, *g, *r, *a].map(|v| (v * 255.0).round() as u8)).collect()
+    }
+
+    pub fn text(&mut self, x: f32, base: f32, px: f32, s: &str, c: Color) {
         let mut pen = x;
         for ch in s.chars() {
             let (m, bits) = font().rasterize(ch, px);
