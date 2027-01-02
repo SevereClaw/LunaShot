@@ -132,7 +132,9 @@ struct Session {
     windows: apps::Windows,
     overlay: Overlay,
     last: Option<Instant>,
-    /// Окно уже обрезано до одного монитора.
+    /// Какую часть снимка закрывает окно: сначала все мониторы, потом один.
+    cover: capture::Rect,
+    /// Окно уже ушло на один монитор, остальные свободны.
     clipped: bool,
     /// После этого клавиатуру уже вернули прежней программе.
     returned: bool,
@@ -992,11 +994,9 @@ impl App {
         unsafe { SetWindowRgn(hwnd(&gl.window), std::ptr::null_mut(), 0) };
         gl.window.set_visible(true);
         set_shy(&gl.window, false);
-        // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
-        for _ in 0..2 {
-            place(&gl.window, &shot);
-        }
-        self.session = Some(Session { shot, windows, overlay, last: None, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
+        let cover = capture::Rect { x: 0, y: 0, w: shot.w, h: shot.h };
+        place(&gl.window, &shot, cover);
+        self.session = Some(Session { shot, windows, overlay, last: None, cover, clipped: false, returned: false, user: None, dismissed: false, ctrl: pressed(VK_CONTROL), timer: None, stamped: Vec::new(), under: None });
         self.draw();
         if let Some(gl) = &self.gl {
             gl.gfx.finish();
@@ -1018,19 +1018,28 @@ impl App {
         s.last = Some(now);
         Gl::target(&gl.context, &gl.surface);
         gl.gfx.begin();
-        let bottom = EXTRA_ROWS + s.shot.h as i32;
-        let area = |m: capture::Rect| [m.x as i32, bottom - (m.y + m.h) as i32, m.w as i32, m.h as i32];
-        let alive = s.overlay.frame(&mut gl.gfx, dt, area);
+        let cover = s.cover;
+        let alive = s.overlay.frame(&mut gl.gfx, dt, |m| area_in(cover, m));
         let _ = gl.surface.swap_buffers(&gl.context);
         if let Some(m) = s.overlay.only().filter(|_| !s.clipped) {
             // Анимация осталась на одном мониторе: остальными уже можно пользоваться.
             s.clipped = true;
             hook::block_win(false);
-            let (x, y) = (m.x as i32, m.y as i32);
+            // Окно переезжает целиком. Обрезать его мало: мышь обрезка пропускает, а на экране
+            // поверх программ остаётся застывший снимок.
+            s.cover = m;
+            cloak(&gl.window, true); // старый кадр не должен мелькнуть на новом месте
             unsafe {
-                let region = CreateRectRgn(x, y, x + m.w as i32, y + m.h as i32);
-                SetWindowRgn(hwnd(&gl.window), region, 1);
+                let region = CreateRectRgn(0, 0, m.w as i32, m.h as i32); // без лишней строки снизу
+                SetWindowRgn(hwnd(&gl.window), region, 0);
             }
+            place(&gl.window, &s.shot, m);
+            Gl::target(&gl.context, &gl.surface);
+            gl.gfx.begin();
+            s.overlay.frame(&mut gl.gfx, 0.0, |o| area_in(m, o));
+            let _ = gl.surface.swap_buffers(&gl.context);
+            gl.gfx.finish();
+            cloak(&gl.window, false);
             set_shy(&gl.window, true);
         }
         // И клавиатурой тоже. Но не раньше, чем отпустят клавишу, которой снимали: её повторы достались бы
@@ -1183,13 +1192,19 @@ fn arrow(key: PhysicalKey) -> Option<[i32; 2]> {
     })
 }
 
-fn place(window: &Window, shot: &Shot) {
-    unsafe {
-        SetWindowPos(
-            hwnd(window), HWND_TOPMOST, shot.x, shot.y, shot.w as i32, shot.h as i32 + EXTRA_ROWS,
-            SWP_NOACTIVATE,
-        );
+/// Ставит окно на часть снимка.
+fn place(window: &Window, shot: &Shot, r: capture::Rect) {
+    let (x, y) = (shot.x + r.x as i32, shot.y + r.y as i32);
+    // Дважды: при переходе на монитор с другим DPI Windows меняет размер сама.
+    for _ in 0..2 {
+        unsafe { SetWindowPos(hwnd(window), HWND_TOPMOST, x, y, r.w as i32, r.h as i32 + EXTRA_ROWS, SWP_NOACTIVATE) };
     }
+}
+
+/// Место монитора `m` в окне, которое закрывает `cover`: от нижнего левого угла, как принято в OpenGL.
+fn area_in(cover: capture::Rect, m: capture::Rect) -> [i32; 4] {
+    let [x, y] = [m.x as i32 - cover.x as i32, m.y as i32 - cover.y as i32];
+    [x, EXTRA_ROWS + cover.h as i32 - (y + m.h as i32), m.w as i32, m.h as i32]
 }
 
 fn open_folder(dir: &Path) {
@@ -1388,11 +1403,11 @@ impl ApplicationHandler<Event> for App {
                 s.overlay.precise = m.state().shift_key();
             }
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
-                let size = PhysicalSize::new(s.shot.w, s.shot.h + EXTRA_ROWS as u32);
+                let size = PhysicalSize::new(s.cover.w, s.cover.h + EXTRA_ROWS as u32);
                 let _ = inner_size_writer.request_inner_size(size);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                s.overlay.mouse = [position.x as f32, position.y as f32];
+                s.overlay.mouse = [position.x as f32 + s.cover.x as f32, position.y as f32 + s.cover.y as f32];
             }
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => s.overlay.press(),
@@ -1593,5 +1608,23 @@ fn main() {
     };
     if let Err(e) = el.run_app(&mut app) {
         error(&e.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitors_keep_their_place_when_the_window_moves() {
+        let rect = |x, y, w, h| capture::Rect { x, y, w, h };
+        let (main, side) = (rect(0, 0, 1920, 1080), rect(1920, 200, 1280, 720));
+        let all = rect(0, 0, 3200, 1080);
+        assert_eq!(area_in(all, main), [0, EXTRA_ROWS, 1920, 1080]);
+        assert_eq!(area_in(all, side), [1920, EXTRA_ROWS + 160, 1280, 720]);
+        // Окно ушло на боковой монитор: он занимает его целиком, а главный остался за краем.
+        assert_eq!(area_in(side, side), [0, EXTRA_ROWS, 1280, 720]);
+        let [x, _, w, _] = area_in(side, main);
+        assert!(x + w <= 0);
     }
 }

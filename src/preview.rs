@@ -84,7 +84,7 @@ pub fn run(args: Args, window: &Window, g: &mut Gfx) -> Result<(), String> {
     let (mut bgra, w, h) = output::read_png(&args.image)?;
     bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
-    crate::place(window, &crate::capture::Shot { x: 0, y: 0, w, h, bgra: Vec::new(), screens: Vec::new() });
+    crate::place(window, &crate::capture::Shot { x: 0, y: 0, w, h, bgra: Vec::new(), screens: Vec::new() }, Rect { x: 0, y: 0, w, h });
     g.set_shot(&bgra, w, h);
     let mut demo = Demo::new(Rect { x: 0, y: 0, w, h }, Style::default());
     for n in 0.. {
